@@ -3,7 +3,7 @@ import type { FoeKind } from '../bosses/foes';
 import type { FightEvent } from '../protocol';
 import { clampToArena, faceTowards } from './arena';
 import type { Fight, Fighter, Foe } from './fight';
-import { checker, hidden, inside, type Pillar, type Shape, type TeleColor } from './mech';
+import { LOOK_CODE, checker, hidden, inside, shapeCode, type Pillar, type Shape, type TeleColor, type TeleLook } from './mech';
 
 /** Where a mechanic comes from: the main boss (default) or its twin (雙子機神). */
 type Src = { src?: 'twin' };
@@ -313,6 +313,8 @@ export interface Tele {
   soak?: number;
   /** 時間牢獄: a cage, for one player who has not taken one */
   cage?: boolean;
+  /** what a circle is, for how it is drawn: something lands, something falls, a burst round the boss */
+  look?: TeleLook;
   /** players see it only until this tick, though it still goes off at `end` (an attack to remember) */
   hideAt?: number;
 }
@@ -331,6 +333,8 @@ interface Pending {
   group: Group;
   run: () => void;
   tele?: Tele;
+  /** the enemy it comes from (its `strike` event says so: the effects take that enemy's element) */
+  src?: string;
 }
 
 /** A pool left on the floor: it hurts whoever stands in it, once a second (from a second after it lands). */
@@ -427,6 +431,10 @@ export class BossBrain {
   private previewing: { shown: boolean } | null = null;
   /** scheduling what was foreseen: unmarked */
   private hiding = false;
+  /** the enemy whose mechanic is being scheduled or is going off */
+  private caster: Foe | null = null;
+  /** set by a mechanic as it goes off: it was done right (a tower, a stack, a spread, a rift, a cage), or not */
+  private verdict: boolean | null = null;
 
   constructor(
     private readonly fight: Fight,
@@ -776,7 +784,18 @@ export class BossBrain {
     for (const p of due) {
       // damage events carry the move's name for the combat log
       this.fight.hitName = p.group.name;
+      // what it sets up as it goes off comes from the same enemy
+      this.caster = p.src ? (this.fight.foes.find((e) => e.id === p.src) ?? null) : null;
+      this.verdict = null;
+      // where it goes off, as it stands now (a stack's holder may be down once it has run)
+      const tele = p.tele;
+      const code = tele && !tele.preview ? this.strikeCode(tele) : null;
       p.run();
+      if (tele && code) {
+        const ok = this.verdict === null ? undefined : this.verdict ? 1 : 0;
+        this.fight.emit({ k: 'strike', i: tele.id, s: code, c: tele.color, f: p.src, v: tele.look ? LOOK_CODE[tele.look] : undefined, ok });
+      }
+      this.caster = null;
       this.fight.hitName = null;
       p.group.left--;
       if (p.group.left === 0 && p.group.scored && !p.group.failed) {
@@ -831,6 +850,7 @@ export class BossBrain {
     this.landTo = to ? clampToArena(f.enc.arena, to[0], to[1], this.foe.r) : null;
     this.memoAt = e.memo ? t0 + sec(e.memo) : null;
     for (const mech of e.mechs) this.schedule(mech, t0, t1, group, top);
+    this.caster = null;
     this.landTo = null;
     this.memoAt = null;
   }
@@ -839,7 +859,7 @@ export class BossBrain {
     group.left++;
     // a preview (未來視) does nothing when it ends; it shows only to a party that can see it
     const preview = this.previewing;
-    const p: Pending = { at, group, run: preview ? () => undefined : run };
+    const p: Pending = { at, group, run: preview ? () => undefined : run, src: this.caster?.id };
     if (tele) {
       const shown = (tele.shown ?? true) && (!preview || preview.shown) && !this.hiding;
       p.tele = { ...tele, id: ++this.seq, end: at, shown, hideAt: this.memoAt ?? undefined, preview: tele.preview || !!preview || undefined };
@@ -887,6 +907,7 @@ export class BossBrain {
     const f = this.fight;
     const boss = this.srcOf(m);
     const size = f.enc.arena.size;
+    this.caster = boss;
     switch (m.k) {
       case 'raidwide':
         for (let k = 0; k < (m.hits ?? 1); k++) {
@@ -919,7 +940,7 @@ export class BossBrain {
         const at = t1 + sec(m.delay ?? 0);
         g.scored = true;
         const shape: Shape = { k: 'circle', x: boss.x, z: boss.z, r: m.r };
-        this.add(at, g, () => this.areaHit(shape, m.dmg, g, boss), { shape, color: 'o', start: this.teleStart(at, t0), shown: this.shown('chariot') });
+        this.add(at, g, () => this.areaHit(shape, m.dmg, g, boss), { shape, color: 'o', start: this.teleStart(at, t0), shown: this.shown('chariot'), look: 'body' });
         return;
       }
       case 'donut': {
@@ -966,7 +987,7 @@ export class BossBrain {
               [x, z] = clampToArena(f.enc.arena, Math.sin(a) * d, Math.cos(a) * d, 0);
             }
             const shape: Shape = { k: 'circle', x, z, r: m.r };
-            this.add(at, g, () => this.areaHit(shape, m.dmg, g, boss), { shape, color: 'o', start: Math.max(t0, at - sec(this.script.tele)), shown: this.shown('rocks') });
+            this.add(at, g, () => this.areaHit(shape, m.dmg, g, boss), { shape, color: 'o', start: Math.max(t0, at - sec(this.script.tele)), shown: this.shown('rocks'), look: 'fall' });
           }
         }
         return;
@@ -1066,7 +1087,7 @@ export class BossBrain {
           g.scored = true;
           const shape: Shape = { k: 'circle', x, z, r: m.land.r };
           const at = Math.max(t1, t0 + leap);
-          this.add(at, g, () => this.areaHit(shape, m.land!.dmg, g, boss), { shape, color: 'o', start: t0 });
+          this.add(at, g, () => this.areaHit(shape, m.land!.dmg, g, boss), { shape, color: 'o', start: t0, look: 'land' });
         }
         return;
       }
@@ -1110,6 +1131,7 @@ export class BossBrain {
             g,
             () => {
               const ins = f.living().filter((q) => inside(shape, q.x, q.z));
+              this.verdict = ins.length >= need && !(m.exact && ins.length > need);
               for (const q of ins) f.hurt(q, m.dmg, boss);
               if (m.exact && ins.length > need) {
                 // 點數環: one too many and the ring takes everyone in it
@@ -1208,7 +1230,7 @@ export class BossBrain {
               const drop = m.drop;
               for (const q of f.living()) {
                 const shape: Shape = { k: 'circle', x: q.x, z: q.z, r: drop.r };
-                this.add(f.tick + sec(drop.delay), g, () => this.areaHit(shape, drop.dmg, g, boss), { shape, color: 'o', start: f.tick });
+                this.add(f.tick + sec(drop.delay), g, () => this.areaHit(shape, drop.dmg, g, boss), { shape, color: 'o', start: f.tick, look: 'fall' });
               }
             }
           },
@@ -1532,7 +1554,7 @@ export class BossBrain {
           const a = base + (k * Math.PI) / 2;
           const [x, z] = [Math.sin(a) * size * 0.55, Math.cos(a) * size * 0.55];
           const shape: Shape = { k: 'circle', x, z, r: size * 0.42 };
-          this.add(t1, g, () => this.puddle(x, z, { r: size * 0.42, dmg: m.dmg, time: m.time }, g.name, boss), { shape, color: 'p', start: t0 });
+          this.add(t1, g, () => this.puddle(x, z, { r: size * 0.42, dmg: m.dmg, time: m.time }, g.name, boss), { shape, color: 'p', start: t0, look: 'pool' });
         }
         return;
       }
@@ -1650,7 +1672,7 @@ export class BossBrain {
           f.leapFoe(boss, x, z, sec(1));
           this.bossEvent('jump', g.name, far.id, boss);
           const land: Shape = { k: 'circle', x, z, r: m.r };
-          this.add(f.tick + sec(1), g, () => this.aimedHit(land, far.id, m.dmg, g, boss), { shape: land, color: 'o', start: f.tick });
+          this.add(f.tick + sec(1), g, () => this.aimedHit(land, far.id, m.dmg, g, boss), { shape: land, color: 'o', start: f.tick, look: 'land' });
           // 啟示光線: then a wide beam from where it landed through the middle, shown 3 s ahead, lingering
           const fb = Math.hypot(x, z) > 0.5 ? faceTowards(x, z, 0, 0) : boss.f;
           const beam: Shape = { k: 'rect', x, z, f: fb, len: this.reachEdge(x, z, fb), w: m.beam.w };
@@ -1867,6 +1889,7 @@ export class BossBrain {
             g,
             () => {
               const ins = f.living().filter((p) => inside(shape, p.x, p.z));
+              this.verdict = ins.length > 0 && !ins.some((p) => p.statuses.some((s) => s.id === 'warp'));
               if (!ins.length) {
                 // nobody stepped in: 懺悔
                 g.failed = true;
@@ -1930,7 +1953,10 @@ export class BossBrain {
       case 'order':
         g.scored = true;
         // the second order is always the other one
-        if (m.then) this.schedule({ k: 'order', move: !m.move, dmg: m.dmg }, t1, t1 + sec(m.then), g, top);
+        if (m.then) {
+          this.schedule({ k: 'order', move: !m.move, dmg: m.dmg, src: m.src }, t1, t1 + sec(m.then), g, top);
+          this.caster = boss;
+        }
         this.add(
           t1,
           g,
@@ -2002,6 +2028,7 @@ export class BossBrain {
             g,
             () => {
               const fresh = f.living().filter((q) => inside(shape, q.x, q.z) && !q.statuses.some((s) => s.id === 'jailed'));
+              this.verdict = fresh.length > 0;
               for (const q of fresh) f.addStatus(q, { id: 'jailed', src: boss.id, until: f.tick + sec(m.gap * n + 5), v: 0 }, false);
               if (fresh.length) return;
               g.failed = true;
@@ -2025,7 +2052,7 @@ export class BossBrain {
         this.add(t1 + sec(m.after ?? 0), g, () => {
           for (const q of f.living()) {
             const shape: Shape = { k: 'circle', x: q.x, z: q.z, r: m.r };
-            this.add(f.tick + sec(m.delay), g, () => this.areaHit(shape, m.dmg, g, boss), { shape, color: 'o', start: f.tick });
+            this.add(f.tick + sec(m.delay), g, () => this.areaHit(shape, m.dmg, g, boss), { shape, color: 'o', start: f.tick, look: 'fall' });
           }
         });
         return;
@@ -2060,7 +2087,7 @@ export class BossBrain {
         }
         const out: Shape = { k: 'circle', x: cx, z: cz, r: m.r };
         const ring: Shape = { k: 'donut', x: dx, z: dz, r0: m.r0, r1: size * 2.4 };
-        this.add(t1, g, () => this.areaHit(out, m.dmg, g, this.foe), { shape: out, color: 'e', start, shown: this.shown('twinCircles') });
+        this.add(t1, g, () => this.areaHit(out, m.dmg, g, this.foe), { shape: out, color: 'e', start, shown: this.shown('twinCircles'), look: 'body' });
         this.add(t1, g, () => this.areaHit(ring, m.dmg, g, tw), { shape: ring, color: 'i', start, shown: this.shown('twinCircles') });
         return;
       }
@@ -2200,6 +2227,21 @@ export class BossBrain {
     this.puddles.push({ tele, armed: f.tick + sec(armed), group: { name, left: 0, failed: false, scored: true }, dmg, hit: new Map(), missed: new Set() });
   }
 
+  /**
+   * The area of a telegraph as it goes off, for its `strike` event: where it really is (a circle on a
+   * player: where they stand now; a bomb: its blast round its holder). null for what has no area.
+   */
+  private strikeCode(t: Tele): (string | number)[] | null {
+    const s = t.shape;
+    const at = t.on ? this.holder(t) : undefined;
+    if (t.on && (!at || at.dead)) return null;
+    const r2 = (v: number) => Math.round(v * 100) / 100;
+    if (s.k === 'circle') return shapeCode(at ? { ...s, x: at.x, z: at.z } : s);
+    if (s.k === 'bomb') return at ? ['c', r2(at.x), r2(at.z), s.r] : null;
+    if (s.k === 'los') return ['s', r2(s.x), r2(s.z)];
+    return shapeCode(s);
+  }
+
   private standing(): { k: number; p: Pillar }[] {
     const f = this.fight;
     const fixed = (f.enc.arena.pillars ?? []).map((p, k) => ({ k, p })).filter(({ k }) => !f.pillarsBroken[k]);
@@ -2294,11 +2336,15 @@ export class BossBrain {
     const f = this.fight;
     const holder = f.players.get(id);
     if (!holder || holder.dead) return;
+    this.verdict = true;
     for (const q of f.living()) {
       if (Math.hypot(q.x - holder.x, q.z - holder.z) > r) continue;
       f.hurt(q, dmg, src);
       // the marked player's own circle is expected; anyone else in it (marked or not) got it wrong
-      if (q.id !== id) this.miss(q, g);
+      if (q.id !== id) {
+        this.miss(q, g);
+        this.verdict = false;
+      }
     }
   }
 
@@ -2308,6 +2354,7 @@ export class BossBrain {
     const holder = f.players.get(id);
     if (!holder || holder.dead) return;
     const ins = f.living().filter((q) => Math.hypot(q.x - holder.x, q.z - holder.z) <= r);
+    this.verdict = ins.length >= want && !(exact && ins.length > want);
     const each = (dmg * want) / Math.max(1, ins.length);
     for (const q of ins) f.hurt(q, each, src);
     if (ins.length < want) for (const q of ins) this.miss(q, g);
@@ -2482,6 +2529,7 @@ export class BossBrain {
     this.addNext.set(a.id, f.tick + sec(atk.every * Math.max(1, 4 / Math.max(1, f.living().length))));
     const size = f.enc.arena.size;
     const hit = f.tick + sec(atk.k === 'cone' ? this.script.tele : 3);
+    this.caster = a;
     if (atk.k === 'exhaust') {
       // it stops to charge a burst around itself: hit a second time within 20 s (以太) is down
       const g: Group = { name: '排氣', left: 0, failed: false, scored: true };

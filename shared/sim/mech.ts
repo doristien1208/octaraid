@@ -119,6 +119,44 @@ export function inside(s: Shape, x: number, z: number): boolean {
   }
 }
 
+const c2 = (v: number) => Math.round(v * 100) / 100;
+
+/**
+ * An area as the snapshots send it (SnapTele.s, and the `strike` event when it goes off): circle, donut,
+ * fan, strip, push, half, tiles, tower. null for what is not a plain area (markers, tethers, line of
+ * sight: the fight adds what those need).
+ */
+export function shapeCode(s: Shape): (string | number)[] | null {
+  switch (s.k) {
+    case 'circle':
+      return ['c', c2(s.x), c2(s.z), s.r];
+    case 'donut':
+      return ['d', c2(s.x), c2(s.z), s.r0, c2(s.r1)];
+    case 'cone':
+      return ['f', c2(s.x), c2(s.z), c2(s.f), c2(s.r), c2(s.deg)];
+    case 'rect':
+      return ['l', c2(s.x), c2(s.z), c2(s.f), c2(s.len), s.w];
+    case 'push':
+      return ['k', c2(s.x), c2(s.z), s.dist];
+    case 'half':
+      return ['h', c2(s.x), c2(s.z), c2(s.f)];
+    case 'tiles':
+      return ['g', s.n, s.cells];
+    case 'tower':
+      return ['T', c2(s.x), c2(s.z), s.r, s.need];
+    default:
+      return null;
+  }
+}
+
+/**
+ * What a circle is, for how it is drawn (v0.9: they all looked alike): `land` something lands there (a
+ * leap), `fall` something falls on it (rocks, drops), `body` a burst round the boss itself (鋼鐵), `pool`
+ * a pool forms there and stays; none: it erupts from the ground.
+ */
+export type TeleLook = 'land' | 'fall' | 'body' | 'pool';
+export const LOOK_CODE: Readonly<Record<TeleLook, 'L' | 'F' | 'B' | 'P'>> = { land: 'L', fall: 'F', body: 'B', pool: 'P' };
+
 /** Moves a shape that sits on a player (spreads and stacks follow their target until they go off). */
 export function placed(s: Shape, x: number, z: number): Shape {
   return s.k === 'circle' ? { ...s, x, z } : s;

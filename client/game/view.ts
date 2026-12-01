@@ -7,12 +7,12 @@ import { FOES, type FoeKind } from '../../shared/bosses/foes';
 import { DENY_TEXT, type C2S, type DenyReason, type FightEvent, type GameResult, type GameStartInfo, type SnapFoe, type SnapPlayer, type Snapshot } from '../../shared/protocol';
 import { angleDiff, clampToArena, faceTowards, reach } from '../../shared/sim/arena';
 import { STATUS, STATUS_IDS } from '../../shared/status';
-import type { Audio } from '../audio';
+import type { Audio, Sfx } from '../audio';
 import { h, store, toast } from '../dom';
 import { loadLayout, type Layout } from '../hotbar';
 import { BAR_ACTIONS, MOVE_KEYS, actionOf, loadBindings, type Bindings, type MoveKey } from '../keys';
 import { hotbarEditor } from '../ui/hotbar-editor';
-import { AUTO_HEAL_KEY, loadQuality, pixelRatioFor, settingsModal } from '../ui/common';
+import { AUTO_HEAL_KEY, effectDensity, loadOthers, loadQuality, pixelRatioFor, settingsModal, shakeOn } from '../ui/common';
 import { buildArena, type ArenaView } from './arena';
 import { loadModels, loadedModels } from './assets';
 import { Avatar } from './avatar';
@@ -22,19 +22,22 @@ import { Effects } from './effects';
 import { Hud, type ResultAction, type SlotState } from './hud';
 import { JUMP } from './look';
 import { Playback } from './playback';
+import { OTHERS_AMOUNT, SkillFx, type At, type Blow, type Use } from './skillfx';
 import { Telegraphs } from './telegraphs';
+import { StatusFx, type Place } from './statusfx';
+import { Vfx, elementOf, type Element } from './vfx';
 
 /** The puff an enemy appears in: rock dust by default, frost for ice, quicksilver for 水銀之手, brass for the dolls. */
-const SPAWN_DUST: Partial<Record<FoeKind, string>> = {
-  prison: '#e8c48a',
-  iceblock: '#cfefff',
-  hand: '#d8e4ee',
-  liquid: '#d8e4ee',
-  doll: '#e0b070',
-  crystal: '#d8c8ff',
-  lightBeacon: '#fff0c0',
-  darkBeacon: '#8a5ad8',
-  bird: '#e0b070',
+const SPAWN_DUST: Partial<Record<FoeKind, number>> = {
+  prison: 0xe8c48a,
+  iceblock: 0xcfefff,
+  hand: 0xd8e4ee,
+  liquid: 0xd8e4ee,
+  doll: 0xe0b070,
+  crystal: 0xd8c8ff,
+  lightBeacon: 0xfff0c0,
+  darkBeacon: 0x8a5ad8,
+  bird: 0xe0b070,
 };
 
 /** Where the view sends its messages: the server, or the in-browser fight of the practice mode. */
@@ -52,25 +55,8 @@ function jumpLift(t: number): number {
 }
 const hittable = (e: SnapFoe) => e.hp > 0 && !e.u && !e.g;
 
-/**
- * Players' area attacks (the circles, fans and strips that flash on the ground) are all blue, so they never
- * look like a boss telegraph (orange, yellow, purple, red): the sorcerer's orange 爆炎術 and 隕星 read as
- * boss attacks (play-test, v0.5.3).
- */
-const PLAYER_AOE = '#4b8dff';
-
-/** Effect colours per job: projectiles, slashes and party buffs. */
-const JOB_FX: Readonly<Record<string, { color: string; shot?: 'orb' | 'arrow' }>> = {
-  guardian: { color: '#9cc3ff' },
-  berserker: { color: '#ff6a5a' },
-  priest: { color: '#ffe08a', shot: 'orb' },
-  warden: { color: '#b9a4ff', shot: 'orb' },
-  brawler: { color: '#ffb05a' },
-  lancer: { color: '#7fe6e6' },
-  ranger: { color: '#d8f5a2', shot: 'arrow' },
-  sorcerer: { color: '#ff7a2c', shot: 'orb' },
-  summoner: { color: '#8ff0d0', shot: 'orb' },
-};
+/** The jobs whose attacks fly to the target (the sound of a skill used). */
+const SHOOTS: ReadonlySet<string> = new Set(['priest', 'warden', 'ranger', 'sorcerer', 'summoner']);
 
 
 /**
@@ -89,8 +75,12 @@ export class GameView {
   private readonly arena: ArenaView;
   /** every enemy on screen by id: the boss, its adds, a prison */
   private readonly foes = new Map<string, { view: FoeView; kind: SnapFoe['kd'] }>();
+  /** one of every enemy kind that is not on the floor at the start, never shown (see warmUp()) */
+  private readonly spare: FoeView[] = [];
   private readonly teles: Telegraphs;
   private readonly effects = new Effects();
+  /** the particle effects of v0.9: boss attacks going off, hits, landings */
+  private readonly vfx = new Vfx(effectDensity(loadQuality()));
   private readonly enc: Encounter;
   private readonly myJob: Job;
   /** which skill sits on which hotbar slot (the player's own layout for this job) */
@@ -120,6 +110,18 @@ export class GameView {
   private raf = 0;
   private lastFrame = 0;
   private frames = 0;
+  /** when each of the boss attacks' sounds last played, ms */
+  private readonly soundAt = new Map<Sfx, number>();
+  /** mechanic statuses drawn on whoever has them (v0.9) */
+  private readonly statusFx: StatusFx;
+  /** the players' skills (v0.9.1) */
+  private readonly skillFx: SkillFx;
+  /** the last skill each player used and how its hit went (the damage events say), for the effect of the hit */
+  private readonly blows = new Map<string, { slot: number; blow: Blow }>();
+  /** how much of other players' skill effects to draw (the setting): 1, 0.4 or 0 */
+  private others = OTHERS_AMOUNT[loadOthers()];
+  /** where everyone on screen is drawn this frame (players and enemies), for what is drawn on them */
+  private readonly places = new Map<string, Place>();
   private fpsFrom = 0;
   private lastCount = -1;
   private lbFull = false;
@@ -169,11 +171,27 @@ export class GameView {
     this.scene.add(sun);
 
     this.arena = buildArena(this.enc);
-    this.teles = new Telegraphs(this.enc.arena);
+    this.teles = new Telegraphs(this.enc.arena, this.vfx);
     this.scene.add(this.arena.group);
     for (const f of info.foes) this.addFoe(f.id, f.kind);
     this.scene.add(this.teles.group);
     this.scene.add(this.effects.group);
+    this.scene.add(this.vfx.group);
+    // on a pale floor (the frozen lake) light is lost: the effects are painted instead
+    this.vfx.bright = new THREE.Color(theme.floor).getHSL({ h: 0, s: 0, l: 0 }).l > 0.75;
+    this.vfx.size = this.enc.arena.size;
+    this.statusFx = new StatusFx(this.vfx, this.enc.arena);
+    this.statusFx.others = this.others;
+    this.scene.add(this.statusFx.group);
+    this.skillFx = new SkillFx(this.vfx);
+    this.skillFx.onShake = (amount, x, z) => this.shake(amount, x, z);
+    this.skillFx.onFlash = (color, amount) => {
+      if (shakeOn()) this.hud.flash(`#${color.toString(16).padStart(6, '0')}`, amount);
+    };
+    this.vfx.onShake = (amount, x, z) => this.shake(amount, x, z);
+    this.vfx.onFlash = (color, amount) => {
+      if (shakeOn()) this.hud.flash(`#${color.toString(16).padStart(6, '0')}`, amount);
+    };
     for (const p of info.players) this.names.set(p.id, p.name);
     this.buildAvatars();
     // the KayKit models normally arrive while the room is waiting; if not, swap them in when they do
@@ -188,8 +206,10 @@ export class GameView {
     window.addEventListener('keyup', this.onKeyUp);
     window.addEventListener('blur', this.onBlur);
     window.addEventListener('octaraid:quality', this.onQuality);
+    window.addEventListener('octaraid:others', this.onOthers);
     this.resize = new ResizeObserver(() => this.fit());
     this.resize.observe(this.root);
+    this.warmUp();
     this.raf = requestAnimationFrame(this.frame);
   }
 
@@ -208,6 +228,43 @@ export class GameView {
     }
     if (this.target) this.pick(this.target);
     if (this.focusAt) this.avatars.get(this.meId)?.hideMarker();
+    // models that arrived after the fight began: their shaders now, not at their first skill
+    if (this.raf) for (const a of this.avatars.values()) this.compileAll(a.root);
+  }
+
+  /**
+   * Builds every shader `root` can need, also those of the parts that are hidden for now (a character's
+   * other weapon, what only shows during one skill): each would otherwise be built the first time it shows.
+   */
+  private compileAll(root: THREE.Object3D): void {
+    const hidden: THREE.Object3D[] = [];
+    root.traverse((o) => {
+      if (o.visible) return;
+      hidden.push(o);
+      o.visible = true;
+    });
+    this.renderer.compile(root, this.camera, this.scene);
+    for (const o of hidden) o.visible = false;
+  }
+
+  /**
+   * Builds the shaders of every enemy that may come later (adds, a prison rock, an ice block) while the
+   * fight loads: the first of a kind to appear would otherwise stop the picture for a moment while its
+   * shader is built (v0.9: measured at 25–50 ms on a fast machine). One of each kind is made, never added
+   * to the scene, and kept until the fight is over, or the renderer would throw the shaders away again.
+   */
+  private warmUp(): void {
+    const holder = new THREE.Group();
+    const here = new Set([...this.foes.values()].map((f) => f.kind));
+    for (const kind of Object.keys(FOES) as FoeKind[]) {
+      if (here.has(kind)) continue;
+      const view = makeFoe(kind);
+      this.spare.push(view);
+      holder.add(view.root);
+    }
+    this.compileAll(holder);
+    for (const f of this.foes.values()) this.compileAll(f.view.root);
+    for (const a of this.avatars.values()) this.compileAll(a.root);
   }
 
   private addFoe(id: string, kind: SnapFoe['kd']): void {
@@ -223,7 +280,7 @@ export class GameView {
     for (const e of s.e) {
       if (!this.foes.has(e.i)) {
         this.addFoe(e.i, e.kd);
-        if (s.ph === 1) this.effects.burst(e.x, 0.6, e.z, FOES[e.kd].ring + 0.6, SPAWN_DUST[e.kd] ?? '#c8b49a', 0.5);
+        if (s.ph === 1) this.vfx.appear(e.x, e.z, FOES[e.kd].ring + 0.6, SPAWN_DUST[e.kd] ?? 0xc8b49a);
       }
       const f = this.foes.get(e.i)!;
       f.view.setState(e.u === 1, e.g === 1);
@@ -235,6 +292,7 @@ export class GameView {
       this.scene.remove(f.view.root);
       f.view.dispose();
       this.foes.delete(id);
+      this.places.delete(id);
     }
   }
 
@@ -262,7 +320,13 @@ export class GameView {
       }
     }
     this.syncFoes(s);
-    this.teles.update(s.tg, (id) => this.drawnAt(id), performance.now());
+    // what went off this tick flashes where it is, before the list drops it
+    this.teles.element = this.mainElement();
+    // one moment for the whole snapshot: the telegraphs count what goes off together
+    const at = performance.now();
+    for (const e of s.ev ?? []) if (e.k === 'strike') this.teles.strike(e, at);
+    this.teles.update(s.tg, (id) => this.drawnAt(id), at);
+    this.statusFx.sync(s, this.meId);
     this.hud.freeze(this.teles.freezeLeft(s.tg));
     this.arena.setBroken(s.pb ?? []);
     for (const e of s.ev ?? []) this.onEvent(e, s);
@@ -329,12 +393,16 @@ export class GameView {
     window.removeEventListener('keyup', this.onKeyUp);
     window.removeEventListener('blur', this.onBlur);
     window.removeEventListener('octaraid:quality', this.onQuality);
+    window.removeEventListener('octaraid:others', this.onOthers);
     this.resize.disconnect();
     this.rig.dispose();
     this.arena.dispose();
     for (const f of this.foes.values()) f.view.dispose();
+    for (const v of this.spare) v.dispose();
     this.teles.dispose();
     this.effects.dispose();
+    this.statusFx.dispose();
+    this.vfx.dispose();
     for (const a of this.avatars.values()) a.dispose();
     this.renderer.dispose();
     this.renderer.forceContextLoss(); // browsers allow only a few WebGL contexts per page
@@ -350,6 +418,46 @@ export class GameView {
     const f = this.foes.get(id);
     if (f) return { x: f.view.root.position.x, y: FOES[f.kind].boss ? 2.6 : 1.4, z: f.view.root.position.z };
     return { x: 0, y: 1, z: 0 };
+  }
+
+  /** What the fight's boss is made of (the first boss on the floor): what pools give off, what unmarked hits look like. */
+  private mainElement(): Element {
+    for (const f of this.foes.values()) if (FOES[f.kind].boss) return elementOf(f.kind);
+    return 'rock';
+  }
+
+  /** What this enemy's attacks are made of (the fight's boss when it is not on the floor any more). */
+  private elementOfFoe(id: string | undefined): Element {
+    const f = id ? this.foes.get(id) : undefined;
+    return f ? elementOf(f.kind) : this.mainElement();
+  }
+
+  /** The circles players stand in, for what rises in them. */
+  private zoneList(s: Snapshot): { x: number; z: number; r: number; ley: boolean }[] {
+    return (s.zn ?? []).map((z) => ({ x: z.x, z: z.z, r: z.r, ley: STATUS_IDS[z.s] === 'ley' }));
+  }
+
+  /** Notes where someone is drawn this frame. */
+  private place(id: string, x: number, z: number, f: number, y: number): void {
+    const p = this.places.get(id);
+    if (p) [p.x, p.z, p.f, p.y] = [x, z, f, y];
+    else this.places.set(id, { x, z, f, y });
+  }
+
+  /** A sound that many things can ask for in the same moment (eight circles going off): once is enough. */
+  private sound(name: Sfx): void {
+    const now = performance.now();
+    if (now - (this.soundAt.get(name) ?? -1e9) < 90) return;
+    this.soundAt.set(name, now);
+    this.audio.play(name);
+  }
+
+  /** Something heavy happened at (x, z): the camera shakes, less the further from me it was. */
+  private shake(amount: number, x: number, z: number): void {
+    if (!shakeOn()) return;
+    const me = this.me ?? { x: 0, z: 0 };
+    const d = Math.hypot(x - me.x, z - me.z);
+    this.rig.shake(amount * Math.max(0.25, 1 - d / 40));
   }
 
   /** Where a player is drawn this frame (null when they are not on screen). */
@@ -401,19 +509,16 @@ export class GameView {
         // 星龍: a breath from its mouth to the target; the last one ends in a blast on the ground
         const mouth = this.avatars.get(e.i)?.dragonMouth();
         const from = mouth ? { x: mouth.x, y: mouth.y, z: mouth.z } : this.where(e.i);
-        this.effects.projectile(from, () => this.where(e.t), e.f ? '#ffe58a' : '#8ff0d0', 'orb', 0.35);
-        if (e.f) {
-          const at = this.where(e.t);
-          window.setTimeout(() => {
-            this.effects.ring(at.x, at.z, 8, PLAYER_AOE, 0.8);
-            this.effects.burst(at.x, 1.5, at.z, 3, '#ffe58a', 0.5);
-          }, 350);
-        }
+        const target = e.t;
+        this.skillFx.pet(from, () => this.spot(target), this.reachOf(target), e.f === 1, this.amountOf(e.i));
         return;
       }
       case 'heal': {
         const at = this.where(e.t);
-        if (!e.hot) this.effects.sparkle(at.x, at.z, '#7dff9a', 7);
+        if (!e.hot) {
+          const max = this.last?.p.find((p) => p.i === e.t)?.mh ?? 10_000;
+          this.skillFx.heal(at.x, at.z, e.a / Math.max(1, max), e.c === 1, this.amountOf(e.s, e.t));
+        }
         if (e.t === this.meId || e.s === this.meId) this.effects.text(at.x, 2.1, at.z, `+${e.a.toLocaleString()}${e.c ? '!' : ''}`, `heal ${e.c ? 'crit' : ''} ${e.hot ? 'small' : ''}`);
         if (e.s === this.meId && !e.hot) this.audio.play('heal');
         // heals I give or get, not the ticks of heal-over-time (too many lines)
@@ -439,7 +544,8 @@ export class GameView {
       case 'raise': {
         this.avatars.get(e.i)?.setDead(false);
         const at = this.where(e.i);
-        this.effects.pillar(at.x, at.z, '#fff3b0');
+        this.vfx.rise(at.x, at.z, 0xfff3b0);
+        this.skillFx.raise(at.x, at.z, this.amountOf(e.by, e.i));
         if (e.i === this.meId) this.audio.play('raise');
         const name = this.names.get(e.i);
         if (name) this.hud.addChat('', e.by ? `${name} 被 ${this.names.get(e.by) ?? ''} 復活` : `${name} 自己站了起來`);
@@ -457,7 +563,10 @@ export class GameView {
           const t = e.t;
           this.effects.mark(() => this.where(t), '#ff3b3b', e.d / TICK_RATE);
         }
-        if (e.m === 'enrage') this.hud.announce(`${e.n}：快打倒它！`, 'bad');
+        if (e.m === 'enrage') {
+          this.hud.announce(`${e.n}：快打倒它！`, 'bad');
+          this.statusFx.enrage(e.i, true);
+        }
         return;
       }
       case 'boss':
@@ -481,7 +590,19 @@ export class GameView {
         return;
       case 'kb': {
         const at = this.where(e.i);
-        this.effects.burst(at.x, 0.4, at.z, 1.2, '#ffffff', 0.3);
+        this.vfx.sparks(at.x, 0.8, at.z, 0xffffff, 6, 5, 0.3);
+        return;
+      }
+      case 'strike': {
+        // a boss attack went off: its blast, by its shape and by what that enemy is made of
+        const el = this.elementOfFoe(e.f);
+        this.vfx.strike(e, el);
+        const shape = e.s[0];
+        if (e.ok === 0) this.sound('fail');
+        else if (e.ok === 1 && (shape === 'T' || e.c === 'y' || e.c === 'c')) this.sound('chime');
+        else if (shape === 'g' || el === 'bolt' || el === 'arc') this.sound('zap');
+        else if (shape === 'l' || shape === 'f' || shape === 'k') this.sound('sweep');
+        else this.sound('boom');
         return;
       }
       case 'fell': {
@@ -500,31 +621,32 @@ export class GameView {
   private onBossMove(e: Extract<FightEvent, { k: 'boss' }>): void {
     const f = this.foes.get(e.i);
     const b = f?.view.root.position ?? new THREE.Vector3();
+    const el = f ? elementOf(f.kind) : this.mainElement();
     switch (e.m) {
       case 'auto':
         if (e.t) {
           const at = this.where(e.t);
-          this.effects.slash(at.x, 1.2, at.z, faceTowards(b.x, b.z, at.x, at.z), '#ff8a6a');
+          this.vfx.claw(at.x, 1.2, at.z, el);
         }
         break;
       case 'buster':
         if (e.t) {
           const at = this.where(e.t);
-          this.effects.burst(at.x, 1.2, at.z, 1.6, '#ff3b3b', 0.45);
+          this.vfx.buster(at.x, at.z, el);
           this.avatars.get(e.t)?.hurt();
         }
         break;
       case 'raidwide':
-        this.effects.wave(b.x, b.z, f && !FOES[f.kind].boss ? this.enc.arena.size * 2 : this.enc.arena.size * 1.3, f && !FOES[f.kind].boss ? '#ff5a3a' : '#ffb03b', 0.9);
+        this.vfx.raidwide(b.x, b.z, el);
         break;
       case 'jump':
         f?.view.act('jump');
-        this.effects.wave(b.x, b.z, 14, '#c8b49a', 1.2);
+        this.vfx.appear(b.x, b.z, f ? FOES[f.kind].ring + 1.5 : 4, 0xc8b49a);
         break;
       case 'prison':
         if (e.t) {
           const at = this.where(e.t);
-          this.effects.burst(at.x, 0.8, at.z, 1.8, '#e8c48a', 0.5);
+          this.vfx.appear(at.x, at.z, 1.8, 0xe8c48a);
           const name = this.names.get(e.t);
           if (e.t === this.meId) this.hud.announce('被困在岩牢裡：等隊友打破', 'bad');
           else if (name) this.hud.addChat('', `${name} 被困在岩牢裡：快打破它`);
@@ -541,29 +663,28 @@ export class GameView {
       case 'key':
         // 時之鳥 and the crystals (起源陣)
         if (e.n === '時之鑰') {
-          this.effects.pillar(b.x, b.z, '#ffd75a', 1.6, 1.2);
+          this.vfx.rise(b.x, b.z, 0xffd75a, 1.4);
           this.hud.addChat('', '時之鳥碰到了所有審判晶石，變成金色：全隊得到時之鑰，P4 的未來視看得到');
         } else if (e.n === '晶石碎裂') {
-          this.effects.burst(b.x, 1, b.z, 1.6, '#c9a8ff', 0.5);
+          this.vfx.sparks(b.x, 1, b.z, 0xc9a8ff, 14, 7, 0.5);
           this.hud.addChat('', '審判晶石放得太靠近王或另一顆晶石，碎掉了');
         } else this.hud.addChat('', '時之鳥沒碰到全部審判晶石：P4 會看不到未來視');
         break;
       case 'revive':
-        this.effects.pillar(b.x, b.z, '#ff7a2c', 1.2, 0.8);
+        this.vfx.rise(b.x, b.z, 0xff7a2c);
         this.hud.addChat('', `${this.names.get(e.i) ?? '小怪'}又站起來了：要一起打倒`);
         break;
       case 'bomb':
-        if (e.t) {
-          const at = this.where(e.t);
-          this.effects.wave(at.x, at.z, 8, '#c86bff', 0.6);
-          this.effects.burst(at.x, 1, at.z, 2, '#c86bff', 0.5);
-        }
+        // its blast is the `strike` of its circle
         break;
       case 'charge':
         f?.view.act('charge');
-        if (e.t) {
+        // a charge's strip has its own `strike`; an image striking from where it stands (時間停止) has not
+        if (e.t && this.last?.e.find((x) => x.i === e.i)?.u === 1) {
           const at = this.where(e.t);
-          this.effects.line(b.x, b.z, faceTowards(b.x, b.z, at.x, at.z), this.enc.arena.size * 2, 6, '#ff6a3a');
+          const d = Math.hypot(at.x - b.x, at.z - b.z);
+          this.vfx.beam(b.x, b.z, faceTowards(b.x, b.z, at.x, at.z), d, 1.6, el, el === 'ice' ? 0x3cc8ff : 0xff5a28);
+          this.vfx.hit(at.x, 1.2, at.z, el, true);
         }
         break;
       case 'glow':
@@ -576,19 +697,19 @@ export class GameView {
         break;
       case 'resonance':
         this.hud.addChat('', '兩王靠得太近：共鳴，傷害提高');
-        for (const v of this.foes.values()) if (FOES[v.kind].boss) this.effects.wave(v.view.root.position.x, v.view.root.position.z, 6, '#ffffff', 0.5);
+        for (const v of this.foes.values()) if (FOES[v.kind].boss) this.vfx.shock(v.view.root.position.x, v.view.root.position.z, 1, 6, 0xffffff, 0.5);
         break;
       case 'fuse':
         this.hud.announce('合體：雙極機神', 'phase');
-        this.effects.pillar(b.x, b.z, '#ffffff', 2.5, 1.2);
-        this.effects.wave(b.x, b.z, 20, '#c86bff', 1);
+        this.vfx.rise(b.x, b.z, 0xffffff, 2);
+        this.vfx.shock(b.x, b.z, 2, 22, 0xc86bff, 1);
         break;
     }
     if (e.m === 'raidwide' && e.n === '失衡') this.hud.addChat('', '兩王血量差太多：失衡，要平均打');
     if (['buster', 'raidwide', 'prison', 'bomb', 'charge'].includes(e.m) && (e.t === this.meId || e.m === 'raidwide')) this.audio.play('hurt');
   }
 
-  /** A skill went off: the caster's animation and the shape of what it did. */
+  /** A skill went off: the caster's animation and its effect. */
   private onUse(id: string, slot: number, step: number, tid: string | undefined): void {
     const a = this.avatars.get(id);
     a?.setCasting(false);
@@ -598,57 +719,61 @@ export class GameView {
     if (!job || !skill) return;
     const fxs: readonly Fx[] = skill.combo ? skill.combo[step % 3]! : skill.fx;
     const from = this.where(id);
-    const color = JOB_FX[job.id]!.color;
     const to = tid ? this.where(tid) : null;
-    const facing = to ? faceTowards(from.x, from.z, to.x, to.z) : (a?.facing ?? 0);
-    if (id === this.meId) this.audio.play(skill.cast ? 'spell' : skill.target === 'enemy' ? (JOB_FX[job.id]!.shot ? 'shot' : 'hit') : 'buff');
-    for (const fx of fxs) {
-      switch (fx.k) {
-        case 'hit':
-          if (to && tid) {
-            const shot = JOB_FX[job.id]!.shot;
-            if (shot && skill.range > 5) this.effects.projectile(from, () => this.where(tid), color, shot, shot === 'arrow' ? 0.22 : 0.32);
-            else this.effects.slash(to.x, 1.4, to.z, facing, color);
-          }
-          break;
-        case 'circle':
-          if (fx.at === 'me') this.effects.ring(from.x, from.z, fx.r, PLAYER_AOE);
-          else if (to) {
-            if (fx.p >= 1000) this.effects.meteor(to.x, to.z, fx.r, PLAYER_AOE);
-            else this.effects.ring(to.x, to.z, fx.r, PLAYER_AOE);
-          }
-          break;
-        case 'cone':
-          this.effects.fan(from.x, from.z, facing, fx.r, fx.deg, PLAYER_AOE);
-          break;
-        case 'line':
-          this.effects.line(from.x, from.z, facing, fx.len, fx.w, PLAYER_AOE);
-          break;
-        case 'buff':
-          if (fx.who === 'party') this.effects.wave(from.x, from.z, fx.r ?? 20, color, 0.7);
-          else this.effects.sparkle(from.x, from.z, color, 6, 0.7);
-          break;
-        case 'provoke':
-          if (to) this.effects.burst(to.x, 3.4, to.z, 0.8, '#ff3b3b', 0.4);
-          break;
-        case 'debuff':
-          if (to) this.effects.burst(to.x, 2.4, to.z, 1.2, '#b06bff', 0.5);
-          break;
-        case 'selfShield':
-          this.effects.sparkle(from.x, from.z, '#9fd8ff', 8, 0.8);
-          break;
-        case 'toAlly':
-        case 'toZone':
-          this.effects.burst(from.x, 1, from.z, 1.4, color, 0.4);
-          break;
-        case 'partyHeal':
-        case 'partyShield':
-          this.effects.wave(from.x, from.z, fx.r, '#7dff9a', 0.6);
-          break;
-        default:
-          break;
-      }
+    const facing = to && tid !== id ? faceTowards(from.x, from.z, to.x, to.z) : (a?.facing ?? 0);
+    if (id === this.meId) this.audio.play(skill.cast ? 'spell' : skill.target === 'enemy' ? (SHOOTS.has(job.id) ? 'shot' : 'hit') : 'buff');
+    const use: Use = {
+      job: job.id,
+      skill,
+      step,
+      fxs,
+      x: from.x,
+      z: from.z,
+      f: facing,
+      me: () => this.spot(id),
+      to: tid ? () => this.spot(tid) : null,
+      reach: tid ? this.reachOf(tid) : 0,
+      party: this.party(),
+      amount: this.amountOf(id, skill.target === 'enemy' ? undefined : tid),
+      mine: id === this.meId,
+      // 炎靈召喚 was still on them a tick ago: this 靈光彈 is 炎靈之擊
+      empowered: job.id === 'summoner' && slot === 0 && !!this.snaps[this.snaps.length - 2]?.p.find((p) => p.i === id)?.st?.some((x) => STATUS_IDS[x[0]] === 'flameSpirit'),
+    };
+    this.blows.set(id, { slot, blow: this.skillFx.use(use) });
+  }
+
+  /** Where someone is drawn now, for an effect: a player's chest, the middle of an enemy (null: not on screen). */
+  private spot(id: string): At | null {
+    const p = this.places.get(id);
+    if (!p) return null;
+    const f = this.foes.get(id);
+    return { x: p.x, y: f ? (FOES[f.kind].boss ? 2.6 : 1.4) : 1.1 + (p.y ?? 0), z: p.z };
+  }
+
+  /** How far an enemy's body reaches from its middle (0 for a player). */
+  private reachOf(id: string): number {
+    const f = this.foes.get(id);
+    return f ? FOES[f.kind].ring : 0;
+  }
+
+  /** The living party, where they are drawn. */
+  private party(): { x: number; z: number }[] {
+    const out: { x: number; z: number }[] = [];
+    for (const p of this.last?.p ?? []) {
+      if (p.d === 1) continue;
+      const at = this.places.get(p.i);
+      out.push(at ? { x: at.x, z: at.z } : { x: p.x, z: p.z });
     }
+    return out;
+  }
+
+  /**
+   * How much of a skill's effect to draw: all of mine; other players' by the setting, but a heal, a shield
+   * or a raise given to me always shows at least a little.
+   */
+  private amountOf(by: string | null | undefined, on?: string): number {
+    if (by === this.meId) return 1;
+    return on === this.meId ? Math.max(0.4, this.others) : this.others;
   }
 
   private onDamage(e: Extract<FightEvent, { k: 'dmg' }>): void {
@@ -656,6 +781,13 @@ export class GameView {
     if (this.isFoe(e.t)) {
       if (e.s) this.hud.addDealt(e.s, e.a);
       if (!e.dot) this.foes.get(e.t)?.view.hit();
+      // how the hit of the skill just used went: its effect is drawn a moment later
+      const used = e.s && !e.dot ? this.blows.get(e.s) : undefined;
+      if (used && used.slot === e.sk) {
+        if (e.c) used.blow.crit = true;
+        if (e.dh) used.blow.direct = true;
+        if (e.pos !== undefined) used.blow.pos = e.pos;
+      }
       if (e.iv) {
         // a twin waiting at 30% for the other: hit the other one
         if (e.s === this.meId) this.effects.text(at.x, 3.2, at.z, '無敵：先打另一隻', 'dealt small');
@@ -670,12 +802,18 @@ export class GameView {
         const skill = e.dot ? '持續傷害' : `「${this.skillName(this.meId, e.sk)}」`;
         this.hud.logCombat('dealt', `你的${skill} → ${this.who(e.t)} ${e.a.toLocaleString()}${how ? `（${how}）` : ''}`);
       }
-      if (e.sk === LB_SLOT) this.effects.ring(at.x, at.z, RULES.lbDpsRadius, PLAYER_AOE, 1);
       return;
     }
     if (e.t === this.meId || this.isFoe(e.s)) {
       const text = e.iv ? '無敵' : e.a === 0 && e.ab ? `吸收 ${e.ab.toLocaleString()}` : `-${e.a.toLocaleString()}`;
       if (e.t === this.meId) this.effects.text(at.x, 2.2, at.z, text, 'taken');
+    }
+    // an enemy's hit shows on whoever took it (not the burn of a mark, tick after tick); mine reddens the screen
+    const share = e.a / Math.max(1, this.last?.p.find((p) => p.i === e.t)?.mh ?? 10_000);
+    if (e.a > 0 && (this.isFoe(e.s) || e.s === null) && share >= 0.04) this.vfx.hit(at.x, 1.2, at.z, this.elementOfFoe(e.s ?? undefined), share >= 0.3);
+    if (e.t === this.meId && e.a > 0 && share >= 0.08) {
+      this.hud.hurt(share * 1.5);
+      if (share >= 0.3) this.shake(0.25, at.x, at.z);
     }
     // the combat log: who took what from which move
     const src = e.s ? this.who(e.s) : '';
@@ -709,8 +847,10 @@ export class GameView {
     this.hud.announce(`${name}：${LIMIT_BREAKS[role].name}`, `lb ${role}`);
     this.audio.play('lb');
     const from = this.where(id);
-    if (role === 'tank') this.effects.dome(from.x, from.z, 16, '#ffd34d');
-    else if (role === 'healer') for (const p of s.p) this.effects.pillar(p.x, p.z, '#fff3b0', 1.4, 1);
+    // 破軍一擊 lands where its damage does
+    const struck = role === 'dps' ? s.ev?.find((e) => e.k === 'dmg' && e.s === id && e.sk === LB_SLOT) : undefined;
+    const at = struck && struck.k === 'dmg' ? this.where(struck.t) : null;
+    this.skillFx.limit(role, { x: from.x, z: from.z, party: this.party(), size: this.enc.arena.size, at, r: RULES.lbDpsRadius, mine: id === this.meId }, this.amountOf(id));
   }
 
   // ------------------------------------------------------------- targets
@@ -904,8 +1044,14 @@ export class GameView {
 
   private onBlur = () => this.held.clear();
 
+  private onOthers = () => {
+    this.others = OTHERS_AMOUNT[loadOthers()];
+    this.statusFx.others = this.others;
+  };
+
   private onQuality = () => {
     this.renderer.setPixelRatio(pixelRatioFor(loadQuality()));
+    this.vfx.particles.density = effectDensity(loadQuality());
     this.fit();
   };
 
@@ -945,17 +1091,19 @@ export class GameView {
       const latest = this.last?.p.find((p) => p.i === id);
       if (latest) {
         av.setDead(latest.d === 1);
-        av.setShield(latest.sh > 0);
         av.setDragon(!!latest.st?.some((x) => STATUS_IDS[x[0]] === 'starDragon'));
         av.setCasting(!!latest.c);
       }
       if (id === this.meId && this.me) {
         av.root.visible = true;
-        av.update(this.me.x, this.me.z, this.me.f, this.me.moving || this.carried, dt, time, Math.max(this.lift(latest), jumpLift((now - this.myJumpAt) / 1000)));
+        const up = Math.max(this.lift(latest), jumpLift((now - this.myJumpAt) / 1000));
+        av.update(this.me.x, this.me.z, this.me.f, this.me.moving || this.carried, dt, time, up);
+        this.place(id, this.me.x, this.me.z, this.me.f, up);
         continue;
       }
       if (!p0 || !p1) {
         av.root.visible = false;
+        this.places.delete(id);
         continue;
       }
       av.root.visible = true;
@@ -965,15 +1113,9 @@ export class GameView {
         av.playJump();
       }
       const l0 = this.lift(p0);
-      av.update(
-        p0.x + (p1.x - p0.x) * k,
-        p0.z + (p1.z - p0.z) * k,
-        p0.f + angleDiff(p0.f, p1.f) * k,
-        p0.m === 1 || p1.m === 1,
-        dt,
-        time,
-        l0 + (this.lift(p1) - l0) * k,
-      );
+      const [x, z, f, up] = [p0.x + (p1.x - p0.x) * k, p0.z + (p1.z - p0.z) * k, p0.f + angleDiff(p0.f, p1.f) * k, l0 + (this.lift(p1) - l0) * k];
+      av.update(x, z, f, p0.m === 1 || p1.m === 1, dt, time, up);
+      this.place(id, x, z, f, up);
       av.setOffline(p1.dc === 1);
     }
     for (const [id, f] of this.foes) {
@@ -981,13 +1123,27 @@ export class GameView {
       const eb = b?.e.find((e) => e.i === id);
       const e0 = ea ?? eb ?? this.last?.e.find((e) => e.i === id);
       const e1 = eb ?? e0;
-      if (e0 && e1) f.view.update(e0.x + (e1.x - e0.x) * k, e0.z + (e1.z - e0.z) * k, e0.f + angleDiff(e0.f, e1.f) * k, dt, time);
+      if (e0 && e1) {
+        const [x, z, facing] = [e0.x + (e1.x - e0.x) * k, e0.z + (e1.z - e0.z) * k, e0.f + angleDiff(e0.f, e1.f) * k];
+        f.view.update(x, z, facing, dt, time);
+        this.place(id, x, z, facing, 0);
+      } else this.places.delete(id);
     }
     this.teles.update(null, (id) => this.drawnAt(id), now);
     this.effects.update(dt, time);
+    this.statusFx.update(dt, time, (id) => this.places.get(id) ?? null);
+    for (const p of this.last?.p ?? []) {
+      if (!p.c || p.d === 1) continue;
+      const at = this.places.get(p.i);
+      const job = this.jobOf(p.i);
+      if (at && job) this.skillFx.casting(p.i, job.id, at.x, at.z, at.f ?? 0, 1 - p.c[1] / Math.max(1, p.c[2]), dt, this.amountOf(p.i), p.c[0] === LB_SLOT);
+    }
+    if (this.last?.zn?.length) this.skillFx.zones(this.zoneList(this.last), dt, 1);
+    this.skillFx.update(dt, time);
+    this.vfx.update(time);
 
     const focus = this.focusAt ?? this.me ?? { x: 0, z: this.enc.arena.size * 0.55 };
-    this.rig.update(focus.x, focus.z);
+    this.rig.update(focus.x, focus.z, now);
     for (const m of this.arena.waymarks) m.rotation.z = this.rig.yaw;
     this.renderer.render(this.scene, this.camera);
     this.labels.render(this.scene, this.camera);

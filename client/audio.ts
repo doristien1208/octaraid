@@ -22,7 +22,12 @@ export type Sfx =
   | 'lb'
   | 'lbReady'
   | 'warn'
-  | 'deny';
+  | 'deny'
+  // boss attacks going off (v0.9)
+  | 'boom'
+  | 'zap'
+  | 'sweep'
+  | 'fail';
 
 /** Sound effects synthesised with Web Audio (no sound files), as in 水球大亂鬥. */
 export class Audio {
@@ -119,6 +124,27 @@ export class Audio {
         break;
       case 'deny':
         this.tone(t, 260, 220, 0.08, 'square', 0.08);
+        break;
+      case 'boom':
+        // a blast on the floor: a low thump under a short rumble
+        this.noise(t, 0.32, 0.3, 420);
+        this.tone(t, 110, 42, 0.28, 'sine', 0.3);
+        break;
+      case 'zap':
+        // electricity: a bright crackle falling in pitch
+        this.noise(t, 0.12, 0.16, 5200);
+        this.tone(t, 1500, 240, 0.14, 'sawtooth', 0.09);
+        break;
+      case 'sweep':
+        // a beam or a fan sweeping by
+        this.noise(t, 0.26, 0.2, 2400);
+        this.tone(t, 420, 140, 0.24, 'triangle', 0.12);
+        break;
+      case 'fail':
+        // a mechanic done wrong blowing up
+        this.noise(t, 0.4, 0.32, 700);
+        this.tone(t, 196, 98, 0.34, 'sawtooth', 0.14);
+        this.tone(t + 0.02, 147, 73, 0.34, 'square', 0.08);
         break;
     }
   }

@@ -20,6 +20,24 @@ export function loadQuality(): Quality {
   return q === 'medium' || q === 'low' ? q : 'high';
 }
 
+/** How much of the effects a quality setting shows (particles; the telegraphs themselves never thin out). */
+export function effectDensity(q: Quality): number {
+  return q === 'high' ? 1 : q === 'medium' ? 0.6 : 0.35;
+}
+
+export const SHAKE_KEY = 'octaraid.shake';
+/** How much of other players' skill effects to draw (v0.9.1): mine always show in full. */
+export type Others = 'all' | 'lite' | 'off';
+export const OTHERS_NAMES: Readonly<Record<Others, string>> = { all: '全部', lite: '簡化', off: '關閉' };
+export function loadOthers(): Others {
+  const v = store.get('octaraid.others');
+  return v === 'lite' || v === 'off' ? v : 'all';
+}
+/** The camera shakes and the screen flashes on heavy hits (v0.9); off for whoever finds it tiring. */
+export function shakeOn(): boolean {
+  return store.get(SHAKE_KEY) !== 'off';
+}
+
 /** Rendering resolution for a quality setting (office PCs with integrated graphics can go lower). */
 export function pixelRatioFor(q: Quality): number {
   const dpr = window.devicePixelRatio || 1;
@@ -51,6 +69,16 @@ export function settingsModal(audio: Audio, onClose?: () => void, job?: JobId): 
   };
   paintAutoHeal();
 
+  const shake = h('button', { class: 'btn' });
+  const paintShake = () => {
+    shake.textContent = `畫面震動與閃光：${shakeOn() ? '開' : '關'}`;
+  };
+  shake.onclick = () => {
+    store.set(SHAKE_KEY, shakeOn() ? 'off' : 'on');
+    paintShake();
+  };
+  paintShake();
+
   const quality = h('div', { class: 'seg' });
   const paintQuality = () => {
     const now = loadQuality();
@@ -73,6 +101,28 @@ export function settingsModal(audio: Audio, onClose?: () => void, job?: JobId): 
   };
   paintQuality();
 
+  const others = h('div', { class: 'seg' });
+  const paintOthers = () => {
+    const now = loadOthers();
+    others.replaceChildren(
+      ...(['all', 'lite', 'off'] as const).map((o) =>
+        h(
+          'button',
+          {
+            class: o === now ? 'on' : '',
+            onclick: () => {
+              store.set('octaraid.others', o);
+              window.dispatchEvent(new Event('octaraid:others'));
+              paintOthers();
+            },
+          },
+          OTHERS_NAMES[o],
+        ),
+      ),
+    );
+  };
+  paintOthers();
+
   let keys = keyEditor(job);
   const close = () => {
     back.remove();
@@ -86,7 +136,11 @@ export function settingsModal(audio: Audio, onClose?: () => void, job?: JobId): 
       { class: 'modal wide' },
       h('h3', null, '設定'),
       h('div', { class: 'row' }, sfx, h('span', { class: 'muted small' }, '畫質'), quality),
-      h('p', { class: 'muted small' }, '畫面卡頓時把畫質調低；只影響這台電腦。'),
+      h('p', { class: 'muted small' }, '畫面卡頓時把畫質調低（特效的粒子也會變少）；只影響這台電腦。'),
+      h('div', { class: 'row' }, shake),
+      h('p', { class: 'muted small' }, '王的重擊會震動鏡頭、全場攻擊會閃一下畫面；覺得刺眼或頭暈可以關掉。'),
+      h('div', { class: 'row' }, h('span', { class: 'muted small' }, '其他人的技能特效'), others),
+      h('p', { class: 'muted small' }, '人多時畫面太亂可以調成簡化或關閉：自己的技能、打在自己身上的治療與護盾、極限技，還有王的預兆與機制，都照常顯示。'),
       h('div', { class: 'row' }, autoHeal),
       h('p', { class: 'muted small' }, '開：沒選隊友時，單體治療給射程內 HP 比例最低的人；關：給自己。'),
       h('h4', null, '按鍵'),

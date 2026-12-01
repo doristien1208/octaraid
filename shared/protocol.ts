@@ -123,6 +123,8 @@ export interface SnapTele {
   x?: string;
   /** a pool on the floor: it hurts all the while, not only when it runs out */
   z?: 1;
+  /** what a circle is, for how it is drawn: L something lands there, F something falls on it, B a burst round the boss, P a pool forms */
+  v?: 'L' | 'F' | 'B' | 'P';
 }
 
 /** A circle on the ground from a skill (星界領域, 魔力湧泉). */
@@ -178,7 +180,13 @@ export type FightEvent =
   /** knocked off the cliff */
   | { k: 'fell'; i: string }
   /** a new enemy appeared */
-  | { k: 'spawn'; i: string };
+  | { k: 'spawn'; i: string }
+  /**
+   * a boss attack went off (v0.9, for the effects): i the telegraph it was (shown or not), s its area as in
+   * SnapTele.s with where it really was, c its colour, f the enemy it came from, v as SnapTele.v;
+   * ok: 1 a tower, stack, spread, rift or cage was done right, 0 it was not
+   */
+  | { k: 'strike'; i: number; s: (string | number)[]; c: TeleColor; f?: string; v?: 'L' | 'F' | 'B' | 'P'; ok?: 0 | 1 };
 
 export interface Snapshot {
   k: number; // tick

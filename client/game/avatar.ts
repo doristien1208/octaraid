@@ -178,7 +178,6 @@ export class Avatar {
   private readonly orbiters: Orbiter[] = [];
   private readonly plate: HTMLElement;
   private readonly picked: THREE.Mesh;
-  private readonly bubble: THREE.Mesh;
   private readonly marker: THREE.Mesh | null = null;
   private dead = false;
   private casting = false;
@@ -211,9 +210,6 @@ export class Avatar {
     this.picked.rotation.x = -Math.PI / 2;
     this.picked.visible = false;
     this.root.add(this.picked);
-    this.bubble = mesh(new THREE.SphereGeometry(0.95, 20, 14), bubbleMaterial(), 0, 0.95, 0);
-    this.bubble.visible = false;
-    this.holder.add(this.bubble);
     this.hitbox = new THREE.Mesh(new THREE.CylinderGeometry(0.55, 0.55, 1.9, 10), hiddenMaterial());
     this.hitbox.position.y = 0.95;
     this.holder.add(this.hitbox);
@@ -433,10 +429,6 @@ export class Avatar {
     if (kind) this.picked.material = pickMaterial(kind);
   }
 
-  setShield(on: boolean): void {
-    this.bubble.visible = on && !this.dead;
-  }
-
   setOffline(off: boolean): void {
     this.plate.classList.toggle('offline', off);
   }
@@ -544,12 +536,6 @@ function pickMaterial(kind: 'enemy' | 'ally'): THREE.Material {
     pickMats.set(kind, m);
   }
   return m;
-}
-
-let bubbleMat: THREE.Material | null = null;
-function bubbleMaterial(): THREE.Material {
-  bubbleMat ??= new THREE.MeshBasicMaterial({ color: 0x9fe8ff, transparent: true, opacity: 0.16, depthWrite: false });
-  return bubbleMat;
 }
 
 let hiddenMat: THREE.Material | null = null;

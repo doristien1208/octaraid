@@ -23,6 +23,11 @@ import { GameView } from './game/view';
  */
 export function startSandbox(app: HTMLElement, audio: Audio): void {
   const q = new URLSearchParams(location.search);
+  if (q.has('vfx')) {
+    // the effect gallery (v0.9): loaded only when asked for
+    void import('./vfxlab').then((m) => m.startVfxLab(app));
+    return;
+  }
   const int = (key: string, lo: number, hi: number, fallback: number) => {
     const raw = q.get(key);
     const v = Number(raw);

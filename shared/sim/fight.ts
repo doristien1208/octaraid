@@ -8,6 +8,7 @@ import { Rng } from '../rng';
 import { STATUS, STATUS_IDS, type StatusId } from '../status';
 import { angleDiff, clampToArena, faceTowards, reach, sideOf, spawnPoints } from './arena';
 import { BossBrain, type BossScript } from './boss';
+import { LOOK_CODE, shapeCode } from './mech';
 import { PRACTICE } from './practice';
 
 export interface StatusInst {
@@ -1331,25 +1332,14 @@ export class Fight {
       let shape: (string | number)[];
       switch (s.k) {
         case 'circle':
-          shape = ['c', r2(s.x), r2(s.z), s.r];
-          break;
         case 'donut':
-          shape = ['d', r2(s.x), r2(s.z), s.r0, r2(s.r1)];
-          break;
         case 'cone':
-          shape = ['f', r2(s.x), r2(s.z), r2(s.f), r2(s.r), r2(s.deg)];
-          break;
         case 'rect':
-          shape = ['l', r2(s.x), r2(s.z), r2(s.f), r2(s.len), s.w];
-          break;
         case 'push':
-          shape = ['k', r2(s.x), r2(s.z), s.dist];
-          break;
         case 'half':
-          shape = ['h', r2(s.x), r2(s.z), r2(s.f)];
-          break;
         case 'tiles':
-          shape = ['g', s.n, s.cells];
+        case 'tower':
+          shape = shapeCode(s)!;
           break;
         case 'los':
           // the arena's pillars as a bit string, then any others standing (冰塊) as x, z, r
@@ -1360,9 +1350,6 @@ export class Fight {
             pillars.map((p) => (s.pillars.includes(p) && !this.pillarsBroken[pillars.indexOf(p)] ? '1' : '0')).join(''),
             ...s.pillars.filter((p) => !pillars.includes(p)).flatMap((p) => [r2(p.x), r2(p.z), p.r]),
           ];
-          break;
-        case 'tower':
-          shape = ['T', r2(s.x), r2(s.z), s.r, s.need];
           break;
         case 'tether':
           shape = ['b', s.b, s.dist];
@@ -1387,7 +1374,7 @@ export class Fight {
           break;
       }
       const o = t.aim ?? b.holder(t)?.id;
-      return { i: t.id, c: t.color, s: shape, o, n: t.end - t.start, l: t.end - this.tick, x: t.text, z: t.zone ? 1 : undefined };
+      return { i: t.id, c: t.color, s: shape, o, n: t.end - t.start, l: t.end - this.tick, x: t.text, z: t.zone ? 1 : undefined, v: t.look ? LOOK_CODE[t.look] : undefined };
     });
   }
 

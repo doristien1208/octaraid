@@ -134,6 +134,9 @@ export class Hud {
   private readonly bossList = h('div', { class: 'boss-list' });
   private readonly bossBars = new Map<string, { el: HTMLElement; hp: HTMLElement; text: HTMLElement; cast: HTMLElement; st: HTMLElement }>();
   private readonly freezeWarn = h('div', { class: 'hud-freeze' });
+  /** the whole screen flashing for a moment (a raid-wide), and its edges going red when I am hit hard */
+  private readonly flashBox = h('div', { class: 'hud-flash' });
+  private readonly hurtBox = h('div', { class: 'hud-hurt' });
   /** what kind of move each enemy is casting (from the cast events): the cast bar's colour */
   private readonly castKinds = new Map<string, Extract<FightEvent, { k: 'bcast' }>['m']>();
   private readonly lbFlash = h('div', { class: 'lb-flash' });
@@ -230,6 +233,9 @@ export class Hud {
     this.el = h(
       'div',
       { class: 'hud' },
+      // under everything else of the HUD: the flash of a raid-wide, the red edges of a hard hit
+      this.flashBox,
+      this.hurtBox,
       this.bossBox,
       h('div', { class: 'hud-left' }, this.myStatus, h('div', { class: 'hud-party' }, h('h4', null, `隊伍 ${info.players.length} 人`), party)),
       h(
@@ -383,6 +389,31 @@ export class Hud {
     this.freezeWarn.textContent = order.move ? (order.left > 1500 ? `讀條結束時要在移動 ${secs}` : `動！ ${secs}`) : order.left > 1500 ? `讀條結束時不要移動 ${secs}` : `停！ ${secs}`;
   }
 
+  /** The whole screen lights up for a moment: `color` as #rrggbb, `amount` 0–1. */
+  flash(color: string, amount: number): void {
+    this.pulse(this.flashBox, amount * 0.5, color);
+  }
+
+  /** I was hit: the edges of the screen go red, more for a bigger share of my HP (0–1). */
+  hurt(amount: number): void {
+    this.pulse(this.hurtBox, Math.min(1, 0.25 + amount));
+  }
+
+  /** My HP is low (and I am up): the red edges keep pulsing. */
+  lowHp(on: boolean): void {
+    this.hurtBox.classList.toggle('low', on);
+  }
+
+  /** Shows an overlay at once and lets it fade (its CSS transition). */
+  private pulse(el: HTMLElement, opacity: number, color?: string): void {
+    el.style.transition = 'none';
+    if (color) el.style.background = color;
+    el.style.opacity = String(Math.max(Number(el.style.opacity) || 0, opacity));
+    void el.offsetWidth; // the next change animates from here
+    el.style.transition = '';
+    el.style.opacity = '0';
+  }
+
   /** A line over the LB gauge for a moment (a mechanic done without a mistake). */
   flashLb(text: string): void {
     this.lbFlash.textContent = text;
@@ -476,6 +507,8 @@ export class Hud {
 
     // the bosses: one bar each (the twins side by side), with what they cast and their own statuses
     const mine = s.p.findIndex((p) => p.i === this.meId);
+    const meNow = s.p[mine];
+    this.lowHp(s.ph === 1 && !!meNow && !meNow.d && meNow.hp / Math.max(1, meNow.mh) < 0.3);
     const bosses = s.e.filter((e) => FOES[e.kd].boss && !(e.g && e.hp > 0));
     const boss = bosses[0] ?? s.e[0];
     for (const e of bosses) {

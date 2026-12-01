@@ -17,6 +17,9 @@ export class CameraRig {
   /** a left click without dragging, in client pixels */
   onClick: ((x: number, y: number) => void) | null = null;
   private top: { pitch: number; dist: number } | null = null;
+  /** how hard the camera is being shaken, 0–1 (it wears off by itself) */
+  private trauma = 0;
+  private shookAt = 0;
   private drag: { id: number; x: number; y: number; button: number; moved: number; at: number } | null = null;
 
   constructor(
@@ -57,10 +60,27 @@ export class CameraRig {
     return [Math.cos(this.yaw), -Math.sin(this.yaw)];
   }
 
-  update(x: number, z: number): void {
+  /** A knock: `amount` 0–1 (a raid-wide is about 0.7). Knocks add up, to 1 at most. */
+  shake(amount: number): void {
+    this.trauma = Math.min(1, this.trauma + amount);
+  }
+
+  /** `now`: ms, for the shake to wear off (about half a second from a full knock). */
+  update(x: number, z: number, now = performance.now()): void {
     const c = Math.cos(this.pitch) * this.dist;
     this.camera.position.set(x + Math.sin(this.yaw) * c, 1 + Math.sin(this.pitch) * this.dist, z + Math.cos(this.yaw) * c);
     this.camera.lookAt(x, 1, z);
+    const dt = this.shookAt ? Math.min(0.1, (now - this.shookAt) / 1000) : 0;
+    this.shookAt = now;
+    if (this.trauma <= 0) return;
+    // the square of it: small knocks barely show, big ones do
+    const s = this.trauma * this.trauma;
+    const t = now / 1000;
+    this.camera.position.x += s * 0.42 * Math.sin(t * 61) * Math.cos(t * 23);
+    this.camera.position.y += s * 0.3 * Math.sin(t * 53 + 1.7);
+    this.camera.position.z += s * 0.42 * Math.cos(t * 47 + 0.6) * Math.sin(t * 29);
+    this.camera.rotation.z += s * 0.018 * Math.sin(t * 43);
+    this.trauma = Math.max(0, this.trauma - dt * 1.9);
   }
 
   dispose(): void {
