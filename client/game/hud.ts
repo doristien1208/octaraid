@@ -4,6 +4,7 @@ import { clock, difficultyName, encounterById } from '../../shared/encounters';
 import { LB_SLOT, LIMIT_BREAKS, jobById, skillAt, type Job, type SkillInfo } from '../../shared/jobs';
 import { END_NAMES, type FightEvent, type GameResult, type GameStartInfo, type SnapStatus, type Snapshot } from '../../shared/protocol';
 import { STATUS, STATUS_IDS } from '../../shared/status';
+import { deathHow, logLines, type LogKind, type LogLine } from '../combatlog';
 import { h, isSubmitKey } from '../dom';
 import { defaultLayout, type Layout } from '../hotbar';
 import { BAR_ACTIONS, keysText, type Bindings } from '../keys';
@@ -28,6 +29,8 @@ export interface HudActions {
 export type SlotState = 'ok' | 'range' | 'target';
 
 const pct = (v: number) => `${Math.max(0, Math.min(100, v * 100)).toFixed(1)}%`;
+/** how many combat log lines a fight keeps for looking back (the box in the HUD shows the last 300) */
+const LOG_KEPT = 1500;
 
 /** Rebuilds an element's children only when `key` changed: the HUD updates 30 times a second. */
 function paint(el: HTMLElement, key: string, build: () => HTMLElement[]): void {
@@ -79,8 +82,7 @@ export interface ResultAction {
   onClick(): void;
 }
 
-/** What a combat log line is about, for its colour. */
-export type LogKind = 'taken' | 'dealt' | 'heal' | 'cast' | 'death' | 'fail' | 'info';
+export type { LogKind };
 
 /** The hover card for a skill: what kind, cast, cooldown, reach, then the description. */
 function skillTip(s: SkillInfo): HTMLElement[] {
@@ -104,9 +106,14 @@ export class Hud {
   private readonly timer = h('div', { class: 'hud-timer' });
   private readonly center = h('div', { class: 'hud-center' });
   private readonly banner = h('div', { class: 'hud-banner' });
+  /** the big name of a stage of the ultimate while its boss arrives (v0.9.2) */
+  private readonly titleBox = h('div', { class: 'hud-title' });
+  private titleTimer = 0;
   private readonly log = h('div', { class: 'hud-log' });
   /** the other channel: who hit whom with what, for how much */
   private readonly combatLog = h('div', { class: 'hud-log combat' });
+  /** the same lines as data (more of them than the box shows) */
+  private readonly lines: LogLine[] = [];
   private readonly chatTab: HTMLButtonElement;
   private readonly combatTab: HTMLButtonElement;
   private channel: 'chat' | 'combat' = 'chat';
@@ -236,6 +243,7 @@ export class Hud {
       // under everything else of the HUD: the flash of a raid-wide, the red edges of a hard hit
       this.flashBox,
       this.hurtBox,
+      this.titleBox,
       this.bossBox,
       h('div', { class: 'hud-left' }, this.myStatus, h('div', { class: 'hud-party' }, h('h4', null, `隊伍 ${info.players.length} 人`), party)),
       h(
@@ -432,6 +440,21 @@ export class Hud {
     this.bannerTimer = window.setTimeout(() => this.banner.classList.remove('show'), 2200);
   }
 
+  /**
+   * A stage's entrance: its name across the screen for `seconds` (`over` the small line above it, e.g. P4;
+   * `grand`: the last stage's, bigger).
+   */
+  title(name: string, over: string, seconds: number, grand: boolean): void {
+    this.titleBox.replaceChildren(h('small', null, over), h('strong', null, name));
+    this.titleBox.style.setProperty('--secs', `${seconds}s`);
+    // a card that is still up starts over
+    this.titleBox.className = 'hud-title';
+    void this.titleBox.offsetWidth;
+    this.titleBox.className = `hud-title show${grand ? ' grand' : ''}`;
+    window.clearTimeout(this.titleTimer);
+    this.titleTimer = window.setTimeout(() => (this.titleBox.className = 'hud-title'), seconds * 1000);
+  }
+
   get chatting(): boolean {
     return document.activeElement === this.chatInput;
   }
@@ -458,6 +481,14 @@ export class Hud {
   logCombat(kind: LogKind, text: string, mine = false): void {
     this.append(this.combatLog, h('div', { class: `cl ${kind}${mine ? ' mine' : ''}` }, text), 300);
     if (this.channel !== 'combat') this.combatTab.classList.add('new');
+    // the whole fight's, for the results card and for looking back from the waiting room
+    this.lines.push(mine ? { k: kind, t: text, m: 1 } : { k: kind, t: text });
+    if (this.lines.length > LOG_KEPT) this.lines.splice(0, this.lines.length - LOG_KEPT);
+  }
+
+  /** Every line of the combat log so far (the newest `LOG_KEPT`). */
+  combatLines(): readonly LogLine[] {
+    return this.lines;
   }
 
   /** Adds a line and keeps the box at the bottom, unless someone scrolled up to read. */
@@ -676,6 +707,48 @@ export class Hud {
     this.results?.remove();
     const secsIn = Math.max(1, result.time);
     const rows = [...result.stats].sort((a, b) => b.dmg - a.dmg);
+    const stats = h(
+      'table',
+      { class: 'stats' },
+      h('thead', null, h('tr', null, h('th', null, ''), h('th', null, '玩家'), h('th', null, '每秒傷害'), h('th', null, '每秒治療'), h('th', null, '承受傷害'), h('th', null, '倒地'), h('th', null, '失誤'))),
+      h(
+        'tbody',
+        null,
+        ...rows.map((st) => {
+          const p = this.info.players.find((x) => x.id === st.id);
+          return h(
+            'tr',
+            { class: st.id === this.meId ? 'mine' : '' },
+            h('td', null, p ? jobBadge(p.job, 'sm') : null),
+            h('td', null, p?.name ?? ''),
+            h('td', null, Math.round(st.dmg / secsIn).toLocaleString()),
+            h('td', null, Math.round(st.heal / secsIn).toLocaleString()),
+            h('td', null, st.taken.toLocaleString()),
+            h('td', null, String(st.deaths)),
+            h('td', null, String(st.mistakes)),
+          );
+        }),
+      ),
+    );
+    // the combat log of the whole fight, on its own tab (the box in the corner is under this card)
+    const log = h('div', { class: 'log-view' }, ...logLines(this.lines));
+    const summary = h('div', { class: 'results-pane' }, stats, this.deathRecap(result));
+    const logPane = h('div', { class: 'results-pane', hidden: true }, log);
+    const tabs = (['結算', '戰鬥紀錄'] as const).map((name, k) =>
+      h(
+        'button',
+        {
+          class: k === 0 ? 'on' : '',
+          onclick: () => {
+            tabs.forEach((t, j) => t.classList.toggle('on', j === k));
+            summary.hidden = k !== 0;
+            logPane.hidden = k !== 1;
+            if (k === 1) log.scrollTop = log.scrollHeight;
+          },
+        },
+        name,
+      ),
+    );
     this.results = h(
       'div',
       { class: 'hud-results' },
@@ -694,35 +767,46 @@ export class Hud {
                 : `，Boss 剩 ${Math.round(result.bossHp * 100)}%`
           }`,
         ),
-        h(
-          'table',
-          { class: 'stats' },
-          h('thead', null, h('tr', null, h('th', null, ''), h('th', null, '玩家'), h('th', null, '每秒傷害'), h('th', null, '每秒治療'), h('th', null, '承受傷害'), h('th', null, '倒地'), h('th', null, '失誤'))),
-          h(
-            'tbody',
-            null,
-            ...rows.map((st) => {
-              const p = this.info.players.find((x) => x.id === st.id);
-              return h(
-                'tr',
-                { class: st.id === this.meId ? 'mine' : '' },
-                h('td', null, p ? jobBadge(p.job, 'sm') : null),
-                h('td', null, p?.name ?? ''),
-                h('td', null, Math.round(st.dmg / secsIn).toLocaleString()),
-                h('td', null, Math.round(st.heal / secsIn).toLocaleString()),
-                h('td', null, st.taken.toLocaleString()),
-                h('td', null, String(st.deaths)),
-                h('td', null, String(st.mistakes)),
-              );
-            }),
-          ),
-        ),
+        h('div', { class: 'seg results-tabs' }, ...tabs),
+        summary,
+        logPane,
         actions ? h('div', { class: 'results-actions' }, ...this.resultButtons(actions)) : h('p', { class: 'muted small' }, '稍後自動回到待機室'),
         (this.resultNote = actions?.some((x) => x.hostOnly) ? h('p', { class: 'muted small' }) : null),
       ),
     );
     this.el.append(this.results);
     this.setHost(this.host);
+  }
+
+  /**
+   * Who went down to what (v0.9.2): for each player, every time they went down: when, the move's name and
+   * by how much the hit overshot their HP (or that they fell, or were put down outright). Nothing when
+   * nobody went down.
+   */
+  private deathRecap(result: GameResult): HTMLElement | null {
+    const deaths = result.deaths ?? [];
+    if (!deaths.length) return null;
+    return h(
+      'div',
+      { class: 'deaths' },
+      h('h4', null, `倒地紀錄（${deaths.length} 次）`),
+      ...this.info.players
+        .filter((p) => deaths.some((d) => d.i === p.id))
+        .map((p) =>
+          h(
+            'div',
+            { class: `row${p.id === this.meId ? ' mine' : ''}` },
+            h('span', { class: 'who' }, jobBadge(p.job, 'sm'), p.name),
+            h(
+              'span',
+              { class: 'list' },
+              ...deaths
+                .filter((d) => d.i === p.id)
+                .map((d) => h('span', { class: 'd' }, h('small', null, clock(d.t)), h('b', null, d.n), h('em', null, deathHow(d)))),
+            ),
+          ),
+        ),
+    );
   }
 
   private resultButtons(actions: readonly ResultAction[]): HTMLButtonElement[] {

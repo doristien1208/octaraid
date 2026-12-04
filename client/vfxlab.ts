@@ -6,9 +6,12 @@ import { JOBS, LIMIT_BREAKS, ROLE_NAMES, SPRINT, SPRINT_SLOT, jobById, skillAt, 
 import { faceTowards } from '../shared/sim/arena';
 import type { FightEvent, SnapStatus, SnapTele, Snapshot } from '../shared/protocol';
 import { STATUS, STATUS_IDS, type StatusId } from '../shared/status';
+import { scriptFor } from '../shared/bosses';
+import { Ambience } from './game/ambience';
 import { atlasCanvas } from './game/atlas';
 import { buildArena } from './game/arena';
 import { CameraRig } from './game/camera';
+import { SHOW_NAMES, ShowFx } from './game/showfx';
 import { SkillFx, type At, type Use } from './game/skillfx';
 import { StatusFx } from './game/statusfx';
 import { Telegraphs } from './game/telegraphs';
@@ -124,6 +127,11 @@ export function startVfxLab(app: HTMLElement): void {
   let teles = new Telegraphs(enc.arena, vfx);
   let statusFx = new StatusFx(vfx, enc.arena);
   let skillFx = new SkillFx(vfx);
+  let showFx = new ShowFx(vfx);
+  /** the air of the arena (v0.9.2), only with &air: the other pictures are of one effect alone */
+  const airOn = q.has('air');
+  let ambience: Ambience | null = airOn ? new Ambience(vfx, enc) : null;
+  if (ambience) scene.add(ambience.group);
   scene.add(teles.group, vfx.group, statusFx.group);
   /** the statuses on each stand-in (p0–p3, boss) and when each was put on (the lab's clock, ms) */
   const worn = new Map<string, Map<StatusId, number>>();
@@ -160,7 +168,17 @@ export function startVfxLab(app: HTMLElement): void {
     statusFx.others = labOthers;
     if (raging) statusFx.enrage('boss', true);
     skillFx = new SkillFx(vfx);
+    showFx.dispose();
+    showFx = new ShowFx(vfx);
+    if (ambience) {
+      scene.remove(ambience.group);
+      ambience.dispose();
+      ambience = new Ambience(vfx, enc);
+      scene.add(ambience.group);
+    }
     play = null;
+    staged = null;
+    hurtHp = 0;
     if (look) rig.dist = baseDist;
     look = null;
     scene.add(teles.group, vfx.group, statusFx.group);
@@ -219,6 +237,13 @@ export function startVfxLab(app: HTMLElement): void {
     done: boolean;
   }
   let play: Play | null = null;
+  /**
+   * A big moment being shown (v0.9.2, showfx.ts): something that takes `lead` seconds and then goes off
+   * (a signature move after its build-up; a change of stage or a fall, which start at once).
+   */
+  let staged: { at: number; lead: number; done: boolean; run: () => void } | null = null;
+  /** the boss stand-in is this hurt (a share of its HP, 0: not): smoke and sparks every frame */
+  let hurtHp = 0;
   /** where the camera looks while a skill is shown (null: where the address says) */
   let look: { x: number; z: number; dist: number } | null = null;
   const BOSS_AT = { x: 0, y: 2.6, z: 0, reach: 2.2 };
@@ -313,6 +338,39 @@ export function startVfxLab(app: HTMLElement): void {
       play = { what: 'pet', job: 'summoner', slot: 0, step: Number(a ?? 0), role: 'dps', flags: b ?? '', at: clock, cast: 0, done: false };
       return a === '1' ? '星龍焰' : '星龍吐息';
     }
+    if (kind === 'wind') {
+      // a signature move: its build-up for `b` seconds (4), then it goes off
+      const name = a ?? '';
+      const secs = Number(b ?? 4) || 4;
+      if (!SHOW_NAMES.windup.includes(name) && !SHOW_NAMES.signature.includes(name)) return null;
+      look = { x: 0, z: 3, dist: 34 };
+      showFx.windup(name, { x: 0, z: 0 }, element, secs, enc.arena.size);
+      staged = { at: clock + secs * 1000, lead: secs, done: false, run: () => void showFx.signature(name, { x: 0, z: 0 }, element, enc.arena.size, STAND.map(([x, z]) => ({ x, z }))) };
+      return name;
+    }
+    if (kind === 'stage') {
+      // the ultimate goes from stage a to stage b (its entrance as long as the script says)
+      const stages = scriptFor('ultimate', true)?.stages ?? [];
+      const [from, to] = [Number(a ?? 4), Number(b ?? 5)];
+      const secs = stages[to]?.intro ?? 0;
+      look = { x: 0, z: 3, dist: 36 };
+      showFx.transition(from, to, to === 2 ? { x: -6, z: 0 } : { x: 0, z: 0 }, enc.arena.size, secs, c === 'moved' ? { x: 7, z: 5 } : undefined);
+      staged = { at: clock, lead: 0, done: true, run: () => {} };
+      return `階段 ${from} → ${to}${secs ? `（入場 ${secs} 秒）` : ''}`;
+    }
+    if (kind === 'fall') {
+      look = { x: 0, z: 3, dist: 26 };
+      const big = a !== 'add';
+      showFx.defeat(big ? 0 : -7, big ? 0 : 7, big ? 4 : 1.6, element, big);
+      staged = { at: clock, lead: 0, done: true, run: () => {} };
+      return big ? '王倒下' : '小怪倒下';
+    }
+    if (kind === 'hurt') {
+      look = { x: 0, z: 3, dist: 22 };
+      hurtHp = Number(a ?? 0.2) || 0.2;
+      staged = { at: clock, lead: 0, done: true, run: () => {} };
+      return `王剩 ${Math.round(hurtHp * 100)}%`;
+    }
     if (kind !== 'skill') return null;
     const job = JOBS.find((j) => j.id === a);
     const slot = Number(b ?? 0);
@@ -390,6 +448,13 @@ export function startVfxLab(app: HTMLElement): void {
     statusFx.update(ms / 1000, clock / 1000, (id) => (id === 'boss' ? { x: 0, z: 0, f: 0, y: 0 } : (where(id) && { ...where(id)!, f: Math.PI, y: 0 })));
     stepPlay(ms);
     skillFx.update(ms / 1000, clock / 1000);
+    if (staged && !staged.done && clock >= staged.at) {
+      staged.done = true;
+      staged.run();
+    }
+    if (hurtHp > 0) showFx.wounded('boss', 0, 0, 4, element, hurtHp, ms / 1000, 6);
+    showFx.update(ms / 1000, clock / 1000);
+    ambience?.update(ms / 1000, clock / 1000, { x: look?.x ?? Number(q.get('fx') ?? 0), z: look?.z ?? Number(q.get('fz') ?? 5) });
     vfx.update(clock / 1000);
   };
 
@@ -487,6 +552,25 @@ export function startVfxLab(app: HTMLElement): void {
     elBox,
     h('div', { class: 'vfxlab-list' }, ...DEMOS.map((d) => h('button', { class: 'btn small', onclick: () => show(d) }, d.name))),
     h('div', { class: 'vfxlab-list' }, ...Object.entries(oneOff).map(([name, run]) => h('button', { class: 'btn small', onclick: run }, name))),
+    h('span', { class: 'muted small' }, '大場面（v0.9.2）：招牌技先蓄力 4 秒再發動；顏色跟上面選的屬性'),
+    h(
+      'div',
+      { class: 'vfxlab-list' },
+      ...[...new Set([...SHOW_NAMES.windup, ...SHOW_NAMES.signature])].map((n) => h('button', { class: 'btn small', onclick: () => start(`wind:${n}`) }, n)),
+    ),
+    h(
+      'div',
+      { class: 'vfxlab-list' },
+      h('button', { class: 'btn small', onclick: () => start('stage:0:1') }, '轉場：幕間'),
+      h('button', { class: 'btn small', onclick: () => start('stage:1:2') }, '入場：P2'),
+      h('button', { class: 'btn small', onclick: () => start('stage:3:4') }, '入場：P3'),
+      h('button', { class: 'btn small', onclick: () => start('stage:4:5') }, '入場：P4'),
+      h('button', { class: 'btn small', onclick: () => start('fall:boss') }, '王倒下'),
+      h('button', { class: 'btn small', onclick: () => start('fall:add') }, '小怪倒下'),
+      h('button', { class: 'btn small', onclick: () => start('hurt:0.2') }, '王剩 20%'),
+      h('button', { class: 'btn small', onclick: () => start('hurt:0.05') }, '王剩 5%'),
+      h('button', { class: 'btn small', onclick: () => (hurtHp = 0) }, '王不冒煙'),
+    ),
     h('span', { class: 'muted small' }, '玩家技能（藍色的人打近戰，下方紅色的人放遠程與輔助）'),
     jobBox,
     skillBox,
@@ -564,7 +648,7 @@ export function startVfxLab(app: HTMLElement): void {
       else if (oneOff[what]) oneOff[what]();
       else {
         title = start(what) ?? what;
-        lead = play?.cast ?? 0;
+        lead = play?.cast ?? staged?.lead ?? 0;
       }
       const until = (lead + at) * 1000;
       while (clock < until) step(Math.min(1000 / 60, until - clock));
@@ -591,7 +675,7 @@ export function startVfxLab(app: HTMLElement): void {
    * the moment it goes off, negative before) or a one-off (seconds since it began).
    */
   const sheet = (what: string, times: number[], cols = 4): string => {
-    if (!DEMOS.some((d) => d.name === what) && !oneOff[what] && !/^(skill|lb|pet):/.test(what)) return `unknown: ${what}`;
+    if (!DEMOS.some((d) => d.name === what) && !oneOff[what] && !/^(skill|lb|pet|wind|stage|fall|hurt):/.test(what)) return `unknown: ${what}`;
     cells(
       times.map((at) => ({ what, at })),
       cols,
@@ -633,7 +717,24 @@ export function startVfxLab(app: HTMLElement): void {
       app.append(c);
     },
     names: () => [...DEMOS.map((d) => d.name), ...Object.keys(oneOff)],
-    /** Plays a skill now: `skill:<job>:<slot>[:<step>[:<flags>]]`, `lb:<role>`, `pet:0|1` (the same names work in sheet() and gallery()). */
+    /** The moves with a show of their own (wind:<name>). */
+    shows: () => SHOW_NAMES,
+    /** Dust at feet (the air needs &air): someone running from (x, z) along +x for `seconds`, then landing from a jump. */
+    feet: (x = -6, z = 8, seconds = 1.2, fast = false) => {
+      if (!ambience) return 'add &air to the address';
+      const speed = fast ? 9 : 6;
+      for (let t = 0; t < seconds; t += 1 / 60) {
+        step(1000 / 60);
+        ambience.step('runner', x + t * speed, z, 1 / 60, fast);
+      }
+      ambience.land(x + seconds * speed + 1.5, z);
+      return 'ran and landed';
+    },
+    /**
+     * Plays something now: `skill:<job>:<slot>[:<step>[:<flags>]]`, `lb:<role>`, `pet:0|1`; the big moments
+     * (v0.9.2): `wind:<move>[:<seconds>]` a signature move with its build-up, `stage:<from>:<to>` the ultimate
+     * changing stage, `fall:boss|add`, `hurt:<share of HP>`. The same names work in sheet() and gallery().
+     */
     play: (what: string) => start(what),
     /** One moment of each of a job's ten skills (the combo's third step), `at` seconds after they go off. */
     skills: (job: JobId, at: number, cols = 5, flags = '') =>

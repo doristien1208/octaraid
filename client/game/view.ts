@@ -1,27 +1,31 @@
 import * as THREE from 'three';
 import { CSS2DRenderer } from 'three/addons/renderers/CSS2DRenderer.js';
 import { RULES, TICK_MS, TICK_RATE } from '../../shared/constants';
-import { encounterById, type Encounter } from '../../shared/encounters';
+import { clock, difficultyName, encounterById, type Encounter } from '../../shared/encounters';
 import { LB_SLOT, LIMIT_BREAKS, SPRINT_SLOT, jobById, skillAt, type Fx, type Job, type SkillInfo } from '../../shared/jobs';
 import { FOES, type FoeKind } from '../../shared/bosses/foes';
-import { DENY_TEXT, type C2S, type DenyReason, type FightEvent, type GameResult, type GameStartInfo, type SnapFoe, type SnapPlayer, type Snapshot } from '../../shared/protocol';
+import { DENY_TEXT, END_NAMES, type C2S, type DenyReason, type FightEvent, type GameResult, type GameStartInfo, type SnapFoe, type SnapPlayer, type Snapshot } from '../../shared/protocol';
 import { angleDiff, clampToArena, faceTowards, reach } from '../../shared/sim/arena';
 import { STATUS, STATUS_IDS } from '../../shared/status';
 import type { Audio, Sfx } from '../audio';
+import { deathHow, saveLastLog } from '../combatlog';
 import { h, store, toast } from '../dom';
 import { loadLayout, type Layout } from '../hotbar';
 import { BAR_ACTIONS, MOVE_KEYS, actionOf, loadBindings, type Bindings, type MoveKey } from '../keys';
 import { hotbarEditor } from '../ui/hotbar-editor';
 import { AUTO_HEAL_KEY, effectDensity, loadOthers, loadQuality, pixelRatioFor, settingsModal, shakeOn } from '../ui/common';
+import { Ambience } from './ambience';
 import { buildArena, type ArenaView } from './arena';
 import { loadModels, loadedModels } from './assets';
 import { Avatar } from './avatar';
 import { makeFoe, type FoeView } from './bosses';
 import { CameraRig } from './camera';
 import { Effects } from './effects';
+import { ASCENT, barsAt, entranceOf, gloomAt, holdOf, isCutscene, shotOf, type Entrance, type Part } from './entrance';
 import { Hud, type ResultAction, type SlotState } from './hud';
 import { JUMP } from './look';
 import { Playback } from './playback';
+import { ShowFx } from './showfx';
 import { OTHERS_AMOUNT, SkillFx, type At, type Blow, type Use } from './skillfx';
 import { Telegraphs } from './telegraphs';
 import { StatusFx, type Place } from './statusfx';
@@ -55,6 +59,16 @@ function jumpLift(t: number): number {
 }
 const hittable = (e: SnapFoe) => e.hp > 0 && !e.u && !e.g;
 
+/**
+ * A boss that comes with a new stage of the ultimate forms this long after the change, over this long (ms);
+ * with an entrance (`Stage.intro`), from 45% to 75% of it. The show (showfx.ts) is timed to the same.
+ */
+const FORM_DELAY = 600;
+const FORM_TIME = 1200;
+
+/** After a clear the results wait this long (ms) for the boss's fall to be seen. */
+const RESULTS_AFTER_FALL = 2600;
+
 /** The jobs whose attacks fly to the target (the sound of a skill used). */
 const SHOOTS: ReadonlySet<string> = new Set(['priest', 'warden', 'ranger', 'sorcerer', 'summoner']);
 
@@ -75,6 +89,40 @@ export class GameView {
   private readonly arena: ArenaView;
   /** every enemy on screen by id: the boss, its adds, a prison */
   private readonly foes = new Map<string, { view: FoeView; kind: SnapFoe['kd'] }>();
+  /** the ultimate's stage as of the last snapshot, and whether this snapshot moved on to the next */
+  private stage: number | undefined;
+  private staging = false;
+  /** bosses that came with a new stage and are still forming: when each starts to (ms) and how long it takes */
+  private readonly forming = new Map<string, { at: number; time: number }>();
+  /**
+   * A stage's entrance being played (entrance.ts has the script): which, since when (ms) and for how long
+   * (s), each boss's part in it, where the old boss fell and where the new one arrives, the camera's own
+   * angle when it began, and the stage's name for the card a cutscene shows late.
+   */
+  private entering: {
+    kind: Entrance;
+    t0: number;
+    secs: number;
+    parts: Map<string, Part>;
+    from: { x: number; z: number };
+    at: { x: number; z: number };
+    yaw: number;
+    /** the way the new boss faces: a cutscene's camera ends in front of it */
+    face: number;
+    title: [string, string] | null;
+    bars: boolean;
+  } | null = null;
+  /** where a cutscene has the camera this frame, and how much of the picture is its: who stands right in front of it is not drawn */
+  private cutEye: { x: number; z: number; w: number } | null = null;
+  /** the arena's lights and sky as built: a cutscene darkens them and gives them back */
+  private readonly hemi: THREE.HemisphereLight;
+  private readonly sun: THREE.DirectionalLight;
+  private readonly sky: THREE.Color;
+  private gloom = 0;
+  /** the entrance of the stage this snapshot moved on to, in seconds (0: none) */
+  private entrance = 0;
+  /** a stage's name stands on the screen until about then (ms): no banner for its first phase */
+  private titledUntil = 0;
   /** one of every enemy kind that is not on the floor at the start, never shown (see warmUp()) */
   private readonly spare: FoeView[] = [];
   private readonly teles: Telegraphs;
@@ -120,6 +168,16 @@ export class GameView {
   private readonly blows = new Map<string, { slot: number; blow: Blow }>();
   /** how much of other players' skill effects to draw (the setting): 1, 0.4 or 0 */
   private others = OTHERS_AMOUNT[loadOthers()];
+  /** the air of the arena, the mist round it, dust at running feet (v0.9.2) */
+  private readonly ambience: Ambience;
+  /** the big moments (v0.9.2): signature moves, the ultimate changing stage, a boss falling or nearly down */
+  private readonly show: ShowFx;
+  /** enemies seen with HP left: the show of one's fall is played when it has none any more */
+  private readonly alive = new Set<string>();
+  /** how high each character was drawn last frame, to tell when it comes down */
+  private readonly lifted = new Map<string, number>();
+  /** the results wait for the last boss to fall */
+  private resultsTimer = 0;
   /** where everyone on screen is drawn this frame (players and enemies), for what is drawn on them */
   private readonly places = new Map<string, Place>();
   private fpsFrom = 0;
@@ -160,14 +218,18 @@ export class GameView {
     this.layout = loadLayout(this.myJob.id);
     this.hud.setLayout(this.layout);
     this.hud.setBindings(this.bindings);
-    this.root = h('div', { class: 'game' }, canvas, this.labels.domElement, this.hud.el);
+    // (the two black bars of a cutscene lie over the picture and under the HUD)
+    this.root = h('div', { class: 'game' }, canvas, this.labels.domElement, h('div', { class: 'cine-bar top' }), h('div', { class: 'cine-bar bottom' }), this.hud.el);
 
     const theme = this.enc.theme;
-    this.scene.background = new THREE.Color(theme.sky);
+    this.sky = new THREE.Color(theme.sky);
+    this.scene.background = this.sky.clone();
     this.scene.fog = new THREE.Fog(theme.sky, 70, 170);
-    this.scene.add(new THREE.HemisphereLight(0xffffff, new THREE.Color(theme.outside), 1.6));
+    this.hemi = new THREE.HemisphereLight(0xffffff, new THREE.Color(theme.outside), 1.6);
+    this.scene.add(this.hemi);
     const sun = new THREE.DirectionalLight(0xffffff, 1.8);
     sun.position.set(-12, 30, 14);
+    this.sun = sun;
     this.scene.add(sun);
 
     this.arena = buildArena(this.enc);
@@ -184,14 +246,15 @@ export class GameView {
     this.statusFx.others = this.others;
     this.scene.add(this.statusFx.group);
     this.skillFx = new SkillFx(this.vfx);
-    this.skillFx.onShake = (amount, x, z) => this.shake(amount, x, z);
-    this.skillFx.onFlash = (color, amount) => {
-      if (shakeOn()) this.hud.flash(`#${color.toString(16).padStart(6, '0')}`, amount);
-    };
-    this.vfx.onShake = (amount, x, z) => this.shake(amount, x, z);
-    this.vfx.onFlash = (color, amount) => {
-      if (shakeOn()) this.hud.flash(`#${color.toString(16).padStart(6, '0')}`, amount);
-    };
+    this.ambience = new Ambience(this.vfx, this.enc);
+    this.scene.add(this.ambience.group);
+    this.show = new ShowFx(this.vfx);
+    for (const fx of [this.vfx, this.skillFx, this.show]) {
+      fx.onShake = (amount, x, z) => this.shake(amount, x, z);
+      fx.onFlash = (color, amount) => {
+        if (shakeOn()) this.hud.flash(`#${color.toString(16).padStart(6, '0')}`, amount);
+      };
+    }
     for (const p of info.players) this.names.set(p.id, p.name);
     this.buildAvatars();
     // the KayKit models normally arrive while the room is waiting; if not, swap them in when they do
@@ -271,8 +334,171 @@ export class GameView {
     if (this.foes.has(id)) return;
     const view = makeFoe(kind);
     this.foes.set(id, { view, kind });
+    if (this.staging && FOES[kind].boss) {
+      // hidden until the show of the new stage has it form (see the frame loop): later and slower in a long entrance
+      const secs = this.entrance;
+      this.forming.set(id, secs > 0 ? { at: performance.now() + secs * 450, time: secs * 300 } : { at: performance.now() + FORM_DELAY, time: FORM_TIME });
+      view.root.visible = false;
+    }
     this.names.set(id, FOES[kind].name);
     this.scene.add(view.root);
+  }
+
+  /**
+   * The ultimate went from stage `from` to stage `to`: the show of it (showfx.ts). A stage with an entrance
+   * (`Stage.intro`) has its bosses arrive in their own way (entrance.ts: the models are held to its script in
+   * the frame loop), the stage's name stands across the screen and a sound goes with it. For the two short
+   * ones the camera draws back and turns towards where they arrive; the last one is a cutscene: the fight
+   * stands still, the HUD goes, two black bars come in and the camera is the script's (see cutscene()).
+   */
+  private onStage(from: number, to: number, s: Snapshot): void {
+    const bosses = s.e.filter((e) => FOES[e.kd].boss && e.g !== 1 && e.hp > 0);
+    const lead = bosses[0] ?? s.e[0];
+    if (!lead) return;
+    // the boss of the stage before, as long as it is still there to see (not what it had summoned: 熾核 and 凍核
+    // come back as adds in P3), and where it is drawn
+    const gone = s.e.filter((e) => FOES[e.kd].boss && (e.g === 1 || e.hp <= 0));
+    const fallen = gone.find((e) => e.i === `boss${from}`) ?? gone.find((e) => e.hp <= 0 && !bosses.some((b) => b.kd === e.kd)) ?? gone.find((e) => e.hp <= 0);
+    const old = fallen ? (this.foes.get(fallen.i)?.view.root.position ?? fallen) : undefined;
+    const secs = this.entrance;
+    const kind = secs > 0 ? entranceOf(lead.kd) : null;
+    this.endEntrance();
+    this.show.transition(from, to, { x: lead.x, z: lead.z }, this.enc.arena.size, secs, old ? { x: old.x, z: old.z } : undefined);
+    if (secs <= 0) return;
+    const [over, name] = (this.enc.stages?.[to] ?? '').split('：');
+    const title: [string, string] = [name ?? over ?? '', name ? (over ?? '') : ''];
+    // the stage's first phase would announce the same name again right after
+    this.titledUntil = performance.now() + secs * 1000 + 1500;
+    if (kind) {
+      // its bosses arrive as the script says, not by growing in
+      const parts = new Map<string, Part>();
+      if (fallen) parts.set(fallen.i, 'old');
+      bosses.forEach((e, k) => parts.set(e.i, k ? 'twin' : 'lead'));
+      for (const id of parts.keys()) this.forming.delete(id);
+      const cut = isCutscene(kind);
+      this.entering = { kind, t0: performance.now(), secs, parts, from: old ? { x: old.x, z: old.z } : { x: lead.x, z: lead.z }, at: { x: lead.x, z: lead.z }, yaw: this.rig.yaw, face: lead.f, title: cut ? title : null, bars: false };
+      this.audio.entrance(kind, secs);
+      if (cut) {
+        this.held.clear();
+        return;
+      }
+    }
+    // the camera takes in all the bosses that arrive
+    const n = Math.max(1, bosses.length);
+    const at = { x: bosses.reduce((v, e) => v + e.x, 0) / n, z: bosses.reduce((v, e) => v + e.z, 0) / n };
+    // (two that come down from the sky: further back and higher up than for one that is put together on the spot)
+    if (kind === 'meteors') this.rig.pull(7, -0.16, secs, { x: at.x, y: 3.2, z: at.z, w: 0.75, reach: 11 });
+    else this.rig.pull(3, -0.08, secs, { x: at.x, y: 3.4, z: at.z, w: 0.7, reach: 10 });
+    this.hud.title(title[0], title[1], secs, false);
+  }
+
+  /**
+   * Holds an enemy that has a part in the entrance being played to its script for this frame: whether it is
+   * drawn, how (FoeView.direct()), and where: (x, z) is where the snapshots have it, what comes back is where
+   * it is drawn. Once the script lets go of it, it is itself again.
+   */
+  private directFoe(id: string, view: FoeView, x: number, z: number, now: number): [number, number] {
+    const en = this.entering;
+    const part = en?.parts.get(id);
+    if (!en || !part) return [x, z];
+    const hold = holdOf(en.kind, part, (now - en.t0) / 1000, en.secs);
+    if (!hold) {
+      en.parts.delete(id);
+      view.direct?.(null);
+      view.root.visible = true;
+      return [x, z];
+    }
+    view.root.visible = hold.shown;
+    view.direct?.(hold);
+    if (hold.along !== undefined) {
+      // the old boss drifts to where the new one arrives while it rises
+      return [en.from.x + (en.at.x - en.from.x) * hold.along, en.from.z + (en.at.z - en.from.z) * hold.along];
+    }
+    if (hold.slide) {
+      // a meteor: in from outside the arena, on the line from the middle through its place
+      const d = Math.hypot(x, z);
+      const [ux, uz] = d > 0.5 ? [x / d, z / d] : [0, -1];
+      return [x + ux * hold.slide, z + uz * hold.slide];
+    }
+    return [x, z];
+  }
+
+  /**
+   * The cutscene of an entrance, every frame: the camera where the script has it (round the boss, wherever
+   * it is between where the old one fell and where the new one lands; never outside the walls), the black
+   * bars and the HUD (what is drawn on the party for its statuses goes with the HUD), the arena's light, and
+   * the stage's name when the new form touches down. Also ends an entrance whose time is up.
+   */
+  private cutscene(now: number): void {
+    const en = this.entering;
+    if (!en) return;
+    const t = (now - en.t0) / 1000;
+    if (t >= en.secs + 0.3) return this.endEntrance();
+    if (!isCutscene(en.kind)) return;
+    const shot = shotOf(t, en.secs);
+    const old = holdOf(en.kind, 'old', t, en.secs);
+    const along = old?.shown ? (old.along ?? 0) : 1;
+    const [cx, cz] = [en.from.x + (en.at.x - en.from.x) * along, en.from.z + (en.at.z - en.from.z) * along];
+    // from the player's side round to the front of the new form, swinging out to the side that is on the way
+    const round = angleDiff(en.yaw, en.face);
+    const a = en.yaw + (round < 0 ? -1 : 1) * shot.turn + round * shot.front;
+    const [ex, ez] = clampToArena(this.enc.arena, cx + Math.sin(a) * shot.dist, cz + Math.cos(a) * shot.dist, 1.5);
+    this.rig.direct({ ex, ey: shot.eye, ez, tx: cx, ty: shot.look, tz: cz, w: shot.w });
+    this.cutEye = { x: ex, z: ez, w: shot.w };
+    const bars = barsAt(t, en.secs);
+    if (bars !== en.bars) {
+      en.bars = bars;
+      this.root.classList.toggle('cine', bars);
+      // (the party's shield bubbles and the like would hang in front of the lens, their owners not drawn)
+      this.statusFx.group.visible = !bars;
+    }
+    this.setGloom(gloomAt(t, en.secs));
+    if (en.title && t >= en.secs * ASCENT.landed) {
+      // its name, as it stands there: on past the end of the cutscene, while the HUD comes back
+      this.hud.title(en.title[0], en.title[1], en.secs * (1 - ASCENT.landed) + 1.2, true);
+      en.title = null;
+    }
+  }
+
+  /** Someone at (x, z) stands right in front of a cutscene's camera: they would fill the picture, so they are not drawn. */
+  private inShot(x: number, z: number): boolean {
+    const eye = this.cutEye;
+    return !!eye && eye.w > 0.35 && Math.hypot(x - eye.x, z - eye.z) < 9.5;
+  }
+
+  /** The entrance is over (or another change of stage cut it short): everything it held is itself again. */
+  private endEntrance(): void {
+    const en = this.entering;
+    if (!en) return;
+    this.entering = null;
+    for (const [id, part] of en.parts) {
+      const f = this.foes.get(id);
+      // (the old boss stays as the script left it, hidden, until it is gone from the snapshots)
+      if (!f || part === 'old') continue;
+      f.view.direct?.(null);
+      f.view.root.visible = true;
+    }
+    this.rig.direct(null);
+    this.cutEye = null;
+    this.root.classList.remove('cine');
+    this.statusFx.group.visible = true;
+    this.setGloom(0);
+  }
+
+  /** How dark a cutscene has the arena, 0 … 1: its lights and its sky go down together (colours only: no shader is built). */
+  private setGloom(g: number): void {
+    if (g === this.gloom) return;
+    this.gloom = g;
+    this.hemi.intensity = 1.6 * (1 - 0.62 * g);
+    this.sun.intensity = 1.8 * (1 - 0.72 * g);
+    (this.scene.background as THREE.Color).copy(this.sky).multiplyScalar(1 - 0.6 * g);
+    this.scene.fog?.color.copy(this.sky).multiplyScalar(1 - 0.6 * g);
+  }
+
+  /** A cutscene is on: the fight stands still (the snapshots say so), so nothing the player does goes anywhere. */
+  private get locked(): boolean {
+    const arriving: readonly number[] | undefined = this.last?.sg?.[3];
+    return arriving?.[2] === 1;
   }
 
   /** Enemies come (adds, a prison) and go (gone from the snapshot after they sank away). */
@@ -283,6 +509,12 @@ export class GameView {
         if (s.ph === 1) this.vfx.appear(e.x, e.z, FOES[e.kd].ring + 0.6, SPAWN_DUST[e.kd] ?? 0xc8b49a);
       }
       const f = this.foes.get(e.i)!;
+      if (e.hp > 0) this.alive.add(e.i);
+      else if (this.alive.delete(e.i) && !this.staging) {
+        // it went down (a change of stage has its own show for the boss that goes)
+        const at = f.view.root.visible ? f.view.root.position : e;
+        this.show.defeat(at.x, at.z, FOES[e.kd].ring, elementOf(e.kd), FOES[e.kd].boss);
+      }
       f.view.setState(e.u === 1, e.g === 1);
       f.view.setCasting(e.c ? e.c[0] : null);
       f.view.setStatuses?.(e.st);
@@ -293,6 +525,8 @@ export class GameView {
       f.view.dispose();
       this.foes.delete(id);
       this.places.delete(id);
+      this.forming.delete(id);
+      this.alive.delete(id);
     }
   }
 
@@ -319,7 +553,15 @@ export class GameView {
         if (this.dead) this.held.clear();
       }
     }
+    // the ultimate moved on to its next stage: the bosses that come with it form over a moment
+    const stage = s.sg?.[0];
+    const from = this.stage;
+    this.staging = stage !== undefined && from !== undefined && stage !== from;
+    this.entrance = this.staging && s.sg?.[3] ? s.sg[3][1] / TICK_RATE : 0;
+    this.stage = stage;
     this.syncFoes(s);
+    if (this.staging) this.onStage(from!, stage!, s);
+    this.staging = false;
     // what went off this tick flashes where it is, before the list drops it
     this.teles.element = this.mainElement();
     // one moment for the whole snapshot: the telegraphs count what goes off together
@@ -365,9 +607,28 @@ export class GameView {
   onEnd(result: GameResult, actions?: readonly ResultAction[]): void {
     this.over = true;
     this.held.clear();
-    this.hud.showResults(result, actions);
-    this.audio.play(result.reason === 'clear' ? 'win' : result.reason === 'test' ? 'chime' : 'lose');
-    if (result.reason === 'clear') for (const [id, a] of this.avatars) if (!this.last?.p.find((p) => p.i === id)?.d) a.cheer();
+    // (a fight that ends in the middle of a cutscene: the HUD has to be there for the results)
+    this.endEntrance();
+    this.closeLog(result);
+    const clear = result.reason === 'clear';
+    this.audio.play(clear ? 'win' : result.reason === 'test' ? 'chime' : 'lose');
+    if (clear) for (const [id, a] of this.avatars) if (!this.last?.p.find((p) => p.i === id)?.d) a.cheer();
+    // a clear: the last boss is still falling (showfx.ts, about a second and a half); the results come after it
+    window.clearTimeout(this.resultsTimer);
+    if (clear) this.resultsTimer = window.setTimeout(() => this.hud.showResults(result, actions), RESULTS_AFTER_FALL);
+    else this.hud.showResults(result, actions);
+  }
+
+  /**
+   * The fight is over: the combat log ends with how it went and who went down to what, and is kept for
+   * looking back at it from the waiting room (v0.9.2).
+   */
+  private closeLog(result: GameResult): void {
+    const name = `${this.enc.name} ${difficultyName(this.info.hard, this.enc.id)}`;
+    const how = `${END_NAMES[result.reason]}，戰鬥時間 ${clock(result.time)}`;
+    this.hud.logCombat('info', `—— ${name}：${how} ——`);
+    for (const d of result.deaths ?? []) this.hud.logCombat('death', `${clock(d.t)} ${this.who(d.i)} 倒地：${d.n}（${deathHow(d)}）`, d.i === this.meId);
+    saveLastLog({ title: `${name}：${how}`, lines: [...this.hud.combatLines()] });
   }
 
   addChat(name: string, text: string): void {
@@ -395,6 +656,7 @@ export class GameView {
     window.removeEventListener('octaraid:quality', this.onQuality);
     window.removeEventListener('octaraid:others', this.onOthers);
     this.resize.disconnect();
+    window.clearTimeout(this.resultsTimer);
     this.rig.dispose();
     this.arena.dispose();
     for (const f of this.foes.values()) f.view.dispose();
@@ -402,6 +664,8 @@ export class GameView {
     this.teles.dispose();
     this.effects.dispose();
     this.statusFx.dispose();
+    this.ambience.dispose();
+    this.show.dispose();
     this.vfx.dispose();
     for (const a of this.avatars.values()) a.dispose();
     this.renderer.dispose();
@@ -537,8 +801,9 @@ export class GameView {
         }
         const name = this.names.get(e.i);
         if (name) this.hud.addChat('', `${name} 倒地`);
-        const cause = this.lastHit.get(e.i);
-        this.hud.logCombat('death', `${this.who(e.i)} 倒下了${cause ? `（${cause}）` : ''}`);
+        // what did it and by how much it overshot their HP (the results list the same)
+        const cause = e.n ? `${e.n}，${deathHow(e)}` : this.lastHit.get(e.i);
+        this.hud.logCombat('death', `${this.who(e.i)} 倒下了${cause ? `（${cause}）` : ''}`, e.i === this.meId);
         return;
       }
       case 'raise': {
@@ -558,6 +823,9 @@ export class GameView {
         this.hud.castKind(e.i, e.m);
         this.hud.logCombat('cast', `${this.who(e.i)} 開始詠唱「${e.n}」`);
         this.audio.play('warn');
+        // the moves with a show of their own build up while they are cast (the boss's place is read every frame)
+        const caster = this.foes.get(e.i);
+        if (caster) this.show.windup(e.n, caster.view.root.position, elementOf(caster.kind), e.d / TICK_RATE, this.enc.arena.size);
         // the boss scripts mark their busters with a telegraph; the training dummy has none
         if (e.m === 'buster' && e.t && this.foes.get(e.i)?.kind === 'dummy') {
           const t = e.t;
@@ -572,10 +840,12 @@ export class GameView {
       case 'boss':
         return this.onBossMove(e);
       case 'phase': {
-        // the first phase starts with the fight: no banner for it
-        if (s.el > TICK_RATE) this.hud.announce(e.u ? `${e.n}：先打倒小怪` : e.n, 'phase');
+        // the first phase starts with the fight, and a stage with an entrance has shown its name: no banner for those
+        if (s.el > TICK_RATE && performance.now() > this.titledUntil) this.hud.announce(e.u ? `${e.n}：先打倒小怪` : e.n, 'phase');
         this.hud.logCombat('info', `── ${e.n} ──`);
         if (e.u) this.audio.play('warn');
+        // a new phase cuts off whatever was being cast
+        this.show.stop();
         return;
       }
       case 'fail': {
@@ -637,7 +907,8 @@ export class GameView {
         }
         break;
       case 'raidwide':
-        this.vfx.raidwide(b.x, b.z, el);
+        // a signature move has its own show; the others the plain blast
+        if (!this.show.signature(e.n, b, el, this.enc.arena.size, this.party())) this.vfx.raidwide(b.x, b.z, el);
         break;
       case 'jump':
         f?.view.act('jump');
@@ -966,6 +1237,8 @@ export class GameView {
     if (e.repeat && skill !== 0) return; // holding the basic skill keeps it going (see useSkill)
     switch (action) {
       case 'chat':
+        // (not while a cutscene has the HUD away: the box would open unseen and swallow the keys)
+        if (this.entering?.bars) return;
         this.held.clear();
         this.hud.openChat();
         return;
@@ -989,7 +1262,7 @@ export class GameView {
   /** Space: my character hops at once; the server tells everyone else (and cuts my cast, as moving does). */
   private jump(): void {
     const now = performance.now();
-    if (this.over || this.dead || this.carried || this.stunned() || now - this.myJumpAt < RULES.jump * TICK_MS) return;
+    if (this.over || this.dead || this.carried || this.locked || this.stunned() || now - this.myJumpAt < RULES.jump * TICK_MS) return;
     // a focused button would take the Space as a click
     if (document.activeElement instanceof HTMLButtonElement) document.activeElement.blur();
     this.myJumpAt = now;
@@ -1000,7 +1273,7 @@ export class GameView {
   /** Sends a skill to the server with the target it should go to; the server has the last word. */
   private useSkill(slot: number, repeat = false): void {
     const s = this.last;
-    if (!s || this.over) return;
+    if (!s || this.over || this.locked) return;
     if (repeat) {
       // a held key repeats ~30 times a second: only ask once the GCD is about to come back
       const mine = s.p.find((p) => p.i === this.meId);
@@ -1095,10 +1368,11 @@ export class GameView {
         av.setCasting(!!latest.c);
       }
       if (id === this.meId && this.me) {
-        av.root.visible = true;
+        av.root.visible = !this.inShot(this.me.x, this.me.z);
         const up = Math.max(this.lift(latest), jumpLift((now - this.myJumpAt) / 1000));
         av.update(this.me.x, this.me.z, this.me.f, this.me.moving || this.carried, dt, time, up);
         this.place(id, this.me.x, this.me.z, this.me.f, up);
+        this.feet(id, this.me.x, this.me.z, up, this.me.moving && !this.carried, this.mySpeed() > RULES.moveSpeed, dt);
         continue;
       }
       if (!p0 || !p1) {
@@ -1106,7 +1380,7 @@ export class GameView {
         this.places.delete(id);
         continue;
       }
-      av.root.visible = true;
+      av.root.visible = !this.inShot(p1.x, p1.z);
       const s1 = pb ? b : a;
       if (s1 && p1.j !== undefined && this.jumpSeen.get(id) !== s1.k - p1.j) {
         this.jumpSeen.set(id, s1.k - p1.j);
@@ -1116,6 +1390,7 @@ export class GameView {
       const [x, z, f, up] = [p0.x + (p1.x - p0.x) * k, p0.z + (p1.z - p0.z) * k, p0.f + angleDiff(p0.f, p1.f) * k, l0 + (this.lift(p1) - l0) * k];
       av.update(x, z, f, p0.m === 1 || p1.m === 1, dt, time, up);
       this.place(id, x, z, f, up);
+      this.feet(id, x, z, up, (p0.m === 1 || p1.m === 1) && p1.d !== 1 && p1.fm !== 1, this.sprinting(p1), dt);
       av.setOffline(p1.dc === 1);
     }
     for (const [id, f] of this.foes) {
@@ -1124,9 +1399,23 @@ export class GameView {
       const e0 = ea ?? eb ?? this.last?.e.find((e) => e.i === id);
       const e1 = eb ?? e0;
       if (e0 && e1) {
-        const [x, z, facing] = [e0.x + (e1.x - e0.x) * k, e0.z + (e1.z - e0.z) * k, e0.f + angleDiff(e0.f, e1.f) * k];
+        const facing = e0.f + angleDiff(e0.f, e1.f) * k;
+        // (an entrance may have it somewhere else for the moment)
+        const [x, z] = this.directFoe(id, f.view, e0.x + (e1.x - e0.x) * k, e0.z + (e1.z - e0.z) * k, now);
         f.view.update(x, z, facing, dt, time);
         this.place(id, x, z, facing, 0);
+        const born = this.forming.get(id);
+        if (born !== undefined) {
+          // a boss arriving with a new stage: nothing for a moment, then it grows to its size with a little overshoot
+          const u = (now - born.at) / born.time;
+          f.view.root.visible = u > 0;
+          const back = u - 1;
+          f.view.root.scale.setScalar(u >= 1 ? 1 : Math.max(0.001, 1 + 2.7 * back * back * back + 1.7 * back * back));
+          if (u >= 1) this.forming.delete(id);
+        } else if (FOES[f.kind].boss && e1.hp > 0 && !e1.g && !e1.u) {
+          // a boss that is nearly down gives off smoke and sparks
+          this.show.wounded(id, x, z, FOES[f.kind].ring, elementOf(f.kind), e1.hp / Math.max(1, e1.mh), dt, f.view.height);
+        }
       } else this.places.delete(id);
     }
     this.teles.update(null, (id) => this.drawnAt(id), now);
@@ -1140,9 +1429,12 @@ export class GameView {
     }
     if (this.last?.zn?.length) this.skillFx.zones(this.zoneList(this.last), dt, 1);
     this.skillFx.update(dt, time);
+    const focus = this.focusAt ?? this.me ?? { x: 0, z: this.enc.arena.size * 0.55 };
+    this.ambience.update(dt, time, focus);
+    this.show.update(dt, time);
     this.vfx.update(time);
 
-    const focus = this.focusAt ?? this.me ?? { x: 0, z: this.enc.arena.size * 0.55 };
+    this.cutscene(now);
     this.rig.update(focus.x, focus.z, now);
     for (const m of this.arena.waymarks) m.rotation.z = this.rig.yaw;
     this.renderer.render(this.scene, this.camera);
@@ -1155,6 +1447,19 @@ export class GameView {
       this.fpsFrom = now;
     }
   };
+
+  /** Dust at a character's feet (ambience.ts): where it runs, and where it comes down from a jump or a leap. */
+  private feet(id: string, x: number, z: number, up: number, running: boolean, fast: boolean, dt: number): void {
+    const was = this.lifted.get(id) ?? 0;
+    this.lifted.set(id, up);
+    if (was > 0.12 && up <= 0.12) this.ambience.land(x, z);
+    else if (running && up <= 0.02) this.ambience.step(id, x, z, dt, fast);
+  }
+
+  /** This player runs faster than on foot alone (疾走). */
+  private sprinting(p: SnapPlayer | undefined): boolean {
+    return !!p?.st?.some((x) => (STATUS[STATUS_IDS[x[0]]!]?.speed ?? 1) > 1);
+  }
 
   /** Height off the ground: the arc of a leap (天降擊, while 滯空 runs) or of a jump (Space). */
   private lift(p: SnapPlayer | undefined): number {
@@ -1185,7 +1490,7 @@ export class GameView {
   private moveMe(dt: number, now: number): void {
     const me = this.me;
     if (!me) return;
-    if (this.carried || this.dead || this.stunned()) {
+    if (this.carried || this.dead || this.locked || this.stunned()) {
       me.moving = false;
       return;
     }

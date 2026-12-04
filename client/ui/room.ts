@@ -6,6 +6,7 @@ import { ROLE_CAPS, ULTIMATE_NEEDS, hpScale, optionOpen, partyNotes, roleCounts,
 import type { C2S, RoomMember, RoomView } from '../../shared/protocol';
 import type { Tally } from '../../shared/vote';
 import type { Audio } from '../audio';
+import { lastLog, lastLogSeq, logLines } from '../combatlog';
 import { clear, copyText, h, isSubmitKey, toast } from '../dom';
 import { loadLayout } from '../hotbar';
 import { BAR_ACTIONS, keysText, loadBindings } from '../keys';
@@ -30,6 +31,13 @@ export class RoomScreen {
   private readonly voteBox = h('div', { class: 'votes' });
   private readonly action = h('div', { class: 'action' });
   private readonly log = h('div', { class: 'chat-log' });
+  /** the other channel: the combat log of the last fight in this tab (v0.9.2), to look back at */
+  private readonly combat = h('div', { class: 'log-view', hidden: true });
+  private readonly chatTab = h('button', { class: 'on', onclick: () => this.setChannel('chat') }, '聊天');
+  private readonly combatTab = h('button', { onclick: () => this.setChannel('combat') }, '戰鬥紀錄');
+  private readonly chatRow = h('div', { class: 'row' });
+  /** the fight whose log the combat channel shows (see lastLogSeq) */
+  private logSeen = -1;
   private readonly chatInput: HTMLInputElement;
   private tallyEl: HTMLElement | null = null;
 
@@ -71,6 +79,7 @@ export class RoomScreen {
     };
     // with a Chinese IME, the first Enter only confirms the composition
     this.chatInput.addEventListener('keydown', (e) => isSubmitKey(e) && sendChat());
+    this.chatRow.append(this.chatInput, h('button', { class: 'btn', onclick: sendChat }, '送出'));
 
     this.el = h(
       'div',
@@ -102,9 +111,10 @@ export class RoomScreen {
           h(
             'section',
             { class: 'panel chat' },
-            h('h3', null, '聊天'),
+            h('div', { class: 'seg chat-tabs' }, this.chatTab, this.combatTab),
             this.log,
-            h('div', { class: 'row' }, this.chatInput, h('button', { class: 'btn', onclick: sendChat }, '送出')),
+            this.combat,
+            this.chatRow,
           ),
         ),
         h('section', { class: 'panel pick' }, h('h3', null, '選擇職業'), ...groups, this.jobDetail),
@@ -389,8 +399,36 @@ export class RoomScreen {
     if (atBottom) log.scrollTop = log.scrollHeight;
   }
 
+  /** 聊天, or the combat log of the last fight. */
+  private setChannel(c: 'chat' | 'combat'): void {
+    this.chatTab.classList.toggle('on', c === 'chat');
+    this.combatTab.classList.toggle('on', c === 'combat');
+    this.log.hidden = c !== 'chat';
+    this.chatRow.hidden = c !== 'chat';
+    this.combat.hidden = c !== 'combat';
+    if (c === 'combat') {
+      this.combatTab.classList.remove('new');
+      this.combat.scrollTop = this.combat.scrollHeight;
+    } else this.log.scrollTop = this.log.scrollHeight;
+  }
+
+  /** Fills the combat channel with the last fight's log, when there is a newer one than it shows. */
+  private loadCombat(): void {
+    const log = lastLog();
+    if (!log || this.logSeen === lastLogSeq()) return;
+    // a fight since the room was last on screen: the tab says so (not for the one found when the page opens)
+    if (this.logSeen >= 0 && this.combat.hidden) this.combatTab.classList.add('new');
+    this.logSeen = lastLogSeq();
+    this.combat.replaceChildren(h('div', { class: 'cl head' }, `上一場：${log.title}`), ...logLines(log.lines));
+    this.combat.scrollTop = this.combat.scrollHeight;
+  }
+
   /** The screen is back (after a fight, or the first time): the chat starts at its newest line. */
   onShow(): void {
-    requestAnimationFrame(() => (this.log.scrollTop = this.log.scrollHeight));
+    this.loadCombat();
+    requestAnimationFrame(() => {
+      this.log.scrollTop = this.log.scrollHeight;
+      this.combat.scrollTop = this.combat.scrollHeight;
+    });
   }
 }

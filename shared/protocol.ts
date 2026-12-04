@@ -152,7 +152,8 @@ export type FightEvent =
   | { k: 'heal'; s: string | null; t: string; a: number; c?: 1; hot?: 1; sk?: number }
   /** a summoned creature of player i (星龍) attacked t; f: its last, big attack */
   | { k: 'pet'; i: string; t: string; f?: 1 }
-  | { k: 'die'; i: string }
+  /** a player went down: n what did it (the move's name), o how much more than their HP it was (none: no damage, they were simply put down), f: off the cliff */
+  | { k: 'die'; i: string; n?: string; o?: number; f?: 1 }
   | { k: 'raise'; i: string; by: string | null }
   /** a Limit Break went off */
   | { k: 'lb'; i: string; r: Role }
@@ -200,8 +201,12 @@ export interface Snapshot {
   tg?: SnapTele[];
   /** the arena's pillars that have shattered */
   pb?: number[];
-  /** the ultimate: [stage, ticks into it, its enrage in seconds (0: an intermission)] */
-  sg?: [number, number, number];
+  /**
+   * the ultimate: [stage, ticks into it, its enrage in seconds (0: an intermission)]; while the stage's
+   * bosses are still arriving (v0.9.2) a fourth: [ticks left of the entrance, its length in ticks], and a 1
+   * after them when the entrance is a cutscene: the fight stands still, only `k` goes on
+   */
+  sg?: [number, number, number] | [number, number, number, [number, number] | [number, number, 1]];
   ev?: FightEvent[];
 }
 
@@ -220,6 +225,20 @@ export interface PlayerStats {
   mistakes: number;
 }
 
+/** One time a player went down (v0.9.2): when, what did it and by how much it overshot their HP. */
+export interface DeathNote {
+  /** who */
+  i: string;
+  /** seconds into the fight */
+  t: number;
+  /** the name of the move (or of the status that burnt them down) */
+  n: string;
+  /** overkill: the damage beyond the HP they had left; undefined when it was not damage (put down outright) */
+  o?: number;
+  /** knocked off the cliff */
+  f?: 1;
+}
+
 export interface GameResult {
   reason: EndReason;
   /** seconds of fighting */
@@ -229,6 +248,8 @@ export interface GameResult {
   /** the ultimate: the stage it ended in */
   stage?: number;
   stats: PlayerStats[];
+  /** every time someone went down, in order (left out when nobody did) */
+  deaths?: DeathNote[];
 }
 
 /** Why a skill did not go off. */

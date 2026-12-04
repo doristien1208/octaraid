@@ -472,10 +472,11 @@ export function ultimate(): BossScript {
     stages: [
       { script: p1, hp: 0.2045, enrageAt: 165 },
       { script: cut, hp: 0, time: 32 },
-      { script: p2, hp: 0.25, enrageAt: 195 },
+      // each new boss arrives with an entrance (v0.9.2); the last one is a cutscene: the fight stands still for it
+      { script: p2, hp: 0.25, enrageAt: 195, intro: 3 },
       { script: stop, hp: 0, time: 14 },
-      { script: p3, hp: 0.2135, enrageAt: 200 },
-      { script: p4, hp: 0.332, enrageAt: 230 },
+      { script: p3, hp: 0.2135, enrageAt: 200, intro: 3 },
+      { script: p4, hp: 0.332, enrageAt: 230, intro: 10, cutscene: true },
     ],
   };
 }

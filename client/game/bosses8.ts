@@ -4,6 +4,7 @@ import type { FoeKind } from '../../shared/bosses/foes';
 import type { SnapStatus } from '../../shared/protocol';
 import { STATUS_IDS } from '../../shared/status';
 import { Figure } from './bosses7';
+import type { Direction } from './foebase';
 import { ball, box, cone, cyl, disc, gem, mesh, ring } from './models';
 
 /**
@@ -19,6 +20,10 @@ const HOVER = 0.45;
 /** The cold tint of 時間停止 and the grey a deity fades to while it cannot be targeted. */
 const COLD = new THREE.Color('#d2eaff');
 const GHOST = new THREE.Color('#8a90a6');
+/** What a deity is made of while a show has turned it to light (Direction.light), before its own light tints it. */
+const HOT = new THREE.Color('#fff3d6');
+/** A deity's heart above the bottom of its rig, metres at scale 1: what it shrinks towards and flies apart from. */
+const HEART = 4.7;
 /** The bird's brass, and the gold it turns as it touches the crystals. */
 const BRASS = new THREE.Color('#b8893a');
 const BRASS_DEEP = new THREE.Color('#7a5a26');
@@ -306,6 +311,19 @@ interface Stance {
 
 const REST: Stance = { l: [-0.25, 0.32, -0.55], r: [-0.25, 0.32, -0.55], lo: [-0.7, 0.55, -1.25], lift: 0, lean: 0, wings: 0, nod: 0 };
 const stance = (s: Partial<Stance>): Stance => ({ ...REST, ...s });
+/** Held by a show with Direction.open at 1: arms out and a little back, palms up, wings wide, the head thrown back. */
+const OPEN: Stance = { l: [0.3, 1.2, -0.35], r: [0.3, 1.2, -0.35], lo: [0.15, 0.85, -0.6], lift: 0, lean: -0.16, wings: 1, nod: -0.55 };
+const mixArm = (a: Arm, b: Arm, k: number): Arm => [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k, a[2] + (b[2] - a[2]) * k];
+/** The stance `k` of the way from rest to OPEN. */
+const opened = (k: number): Stance => ({
+  l: mixArm(REST.l, OPEN.l, k),
+  r: mixArm(REST.r, OPEN.r, k),
+  lo: mixArm(REST.lo, OPEN.lo, k),
+  lift: 0,
+  lean: OPEN.lean * k,
+  wings: k,
+  nod: OPEN.nod * k,
+});
 
 /** A deity's arm as built: shoulder, elbow and hand, and the angles it has this frame. */
 interface Limb {
@@ -344,6 +362,17 @@ interface Piece {
   spin: THREE.Vector3;
   /** how far above the floor it comes to rest */
   rest: number;
+}
+
+/** A part of a deity a show can fling away from the rest (Direction.apart): where it belongs, which way it flies and how it tumbles. */
+interface Part {
+  o: THREE.Object3D;
+  rest: THREE.Vector3;
+  /** metres at `apart` 1, in its parent's frame */
+  away: THREE.Vector3;
+  spin: THREE.Vector3;
+  /** pose() gives it a rotation of its own every frame (the tumble is added to it); z only: the halos */
+  posed: boolean | 'z';
 }
 
 /** A deity's colours and size. */
@@ -390,7 +419,13 @@ abstract class Deity extends Shining {
   protected readonly limbs: Limb[] = [];
   private readonly wings: { g: THREE.Group; side: number; feathers: THREE.Mesh[] }[] = [];
   protected readonly dials: Dial[] = [];
-  private readonly paints: { m: THREE.MeshToonMaterial; base: THREE.Color; glows: boolean }[] = [];
+  private readonly paints: { m: THREE.MeshToonMaterial; base: THREE.Color; glows: boolean; lit: THREE.Color; glow: number }[] = [];
+  /** what a show can fling apart (made the first time one does: the forms add arms and halos of their own) */
+  private parts: Part[] | null = null;
+  private scattered = false;
+  /** what it is made of while a show has it turned to light: white heat, a little of its own light in it */
+  private readonly heat = new THREE.Color();
+  private readonly tint = new THREE.Color();
   protected readonly armour: THREE.MeshToonMaterial;
   protected readonly under: THREE.MeshToonMaterial;
   protected readonly gold: THREE.MeshToonMaterial;
@@ -584,7 +619,7 @@ abstract class Deity extends Shining {
   private paint(color: string, emissive: string | null = null, glow = 0): THREE.MeshToonMaterial {
     const m = this.lit(color, emissive ?? color, emissive ? glow : 0);
     m.transparent = true;
-    this.paints.push({ m, base: new THREE.Color(color), glows: !!emissive && glow > 0 });
+    this.paints.push({ m, base: new THREE.Color(color), glows: !!emissive && glow > 0, lit: m.emissive.clone(), glow: m.emissiveIntensity });
     return m;
   }
 
@@ -720,18 +755,21 @@ abstract class Deity extends Shining {
       if (this.hold <= 0 || this.gone) this.move = null;
     }
     for (const k of this.moves) this.weights.set(k, this.gone ? 0 : toward(this.weight(k), this.move === k ? 1 : 0, 4, dt));
-    this.ghost = toward(this.ghost, this.untargetable && !this.gone ? 1 : 0, 2.5, dt);
+    // a show has it (Direction): it looks as the show says, and one that is gone does not fall apart yet
+    const held = this.directed;
+    this.ghost = held ? (held.ghost ?? 0) : toward(this.ghost, this.untargetable && !this.gone ? 1 : 0, 2.5, dt);
     this.steady(this.ground, 0);
     this.effects(dt, time);
-    if (this.gone) {
+    if (this.gone && !held) {
+      if (this.scattered) this.scatter(0);
       this.collapse(dt);
       return;
     }
     if (this.pieces) this.mend();
 
-    this.clock += dt * this.tempo();
+    this.clock += dt * (held ? (held.tempo ?? 1) : this.tempo());
     const c = this.clock;
-    const st = this.stanceOf(this.move);
+    const st = held ? opened(clamp01(held.open ?? 0)) : this.stanceOf(this.move);
     const n = this.now;
     n.lift = toward(n.lift, st.lift, 3, dt);
     n.lean = toward(n.lean, st.lean, 4, dt);
@@ -741,7 +779,9 @@ abstract class Deity extends Shining {
     const hop = this.hop;
     // it floats and bobs, leans into the way it glides, the robe and the pendulum trailing behind
     const r = this.rig;
-    this.steady(r, HOVER + Math.sin(c * 1.1) * 0.1 + n.lift + hop * 3.2);
+    const size = held ? Math.max(0.001, held.size ?? 1) : 1;
+    this.steady(r, HOVER + Math.sin(c * 1.1) * 0.1 + n.lift + hop * 3.2 + (held?.lift ?? 0) + (1 - size) * HEART * this.look.scale);
+    if (size !== 1) r.scale.multiplyScalar(size);
     r.rotation.set(n.lean + sw * 0.14 + this.jolt(time, 0.02), 0, Math.sin(c * 0.7) * 0.02 + this.jolt(time, 0.015));
     this.torso.position.y = 3.3 + Math.sin(c * 1.3) * 0.03;
     this.skirt.rotation.set(sw * 0.16 + Math.sin(c * 0.9) * 0.02, 0, 0);
@@ -766,7 +806,7 @@ abstract class Deity extends Shining {
       w.g.rotation.set(-0.12, w.side * (0.42 - spread * 0.3 + sw * 0.3), 0);
       w.feathers.forEach((f, k) => (f.rotation.z = -w.side * (0.4 - spread * 0.1 + k * (this.gap + spread * 0.1 + breathe))));
     }
-    const rate = this.haloRate();
+    const rate = held ? (held.tempo ?? 1) : this.haloRate();
     for (const d of this.dials) {
       d.turned += dt * rate;
       d.group.rotation.z = d.turned * d.spin;
@@ -774,14 +814,95 @@ abstract class Deity extends Shining {
       for (const g of d.gears) g.m.rotation.z = d.turned * g.rate;
     }
     this.coreCog.rotation.z = c * 0.8;
+    const apart = held ? clamp01(held.apart ?? 0) : 0;
+    if (apart > 0 || this.scattered) this.scatter(apart);
     this.colour(1);
-    this.shadowMat.opacity = 0.22 * (1 - Math.min(0.6, (r.position.y - HOVER) / 8));
+    const light = held ? clamp01(held.light ?? 0) : 0;
+    // a body of light throws no shadow, and one in pieces has none to speak of
+    this.shadowMat.opacity = 0.22 * (1 - Math.min(0.6, (r.position.y - HOVER) / 8)) * (1 - light) * (1 - apart) * (1 - this.ghost * 0.5);
+    // the glow round it while it is light (the flash of its heart, used for this while it stands)
+    this.flash.visible = light > 0.02;
+    if (this.flash.visible) {
+      this.flash.position.set(0, HEART, 0.2);
+      this.flash.scale.setScalar(7 + light * 4 + Math.sin(time * 7) * 0.5);
+      this.flash.material.opacity = light * 0.5;
+    }
+  }
+
+  /** It carries itself (see pose()): a show's lift and size go on the rig, so its shadow stays on the floor. */
+  protected stage(d: Direction): void {
+    void d;
+  }
+
+  /**
+   * Its parts `apart` of the way from where they belong to all over the place (a show's Direction.apart):
+   * head, arms, wings, halos, trunk and robe fly out from its heart, each tumbling, and the cogs that spill
+   * when it dies hang in the air round it. 0 puts everything back.
+   */
+  private scatter(apart: number): void {
+    if (!this.parts) {
+      const from = new THREE.Vector3();
+      const loose = [this.head, ...this.limbs.map((l) => l.root), ...this.wings.map((w) => w.g)];
+      const list: [THREE.Object3D, boolean | 'z'][] = [
+        ...loose.map((o): [THREE.Object3D, boolean] => [o, true]),
+        ...this.dials.map((d): [THREE.Object3D, 'z'] => [d.group, 'z']),
+        [this.torso, false],
+        [this.skirt, true],
+      ];
+      this.parts = list.map(([o, posed], k) => {
+        // which way from the heart it lies (what hangs on the trunk: measured in the trunk's frame, 3.3 m up)
+        from.copy(o.position);
+        if (o.parent === this.torso) from.y += 3.3;
+        from.y -= HEART;
+        const trunk = o === this.torso || o === this.skirt;
+        if (from.lengthSq() < 0.04) from.set(0, 1, 0);
+        from.normalize();
+        // never into the floor, and a little towards whoever looks at its front
+        from.y = Math.max(from.y, -0.15);
+        from.z += 0.15;
+        const far = trunk ? (o === this.torso ? 1.6 : 2.4) : 5 + ((k * 0.37) % 1) * 4.5;
+        const away = trunk ? new THREE.Vector3(0, o === this.torso ? far : -far * 0.6, 0) : from.normalize().multiplyScalar(far);
+        const spin = new THREE.Vector3(((k * 0.37) % 1) * 5 - 2.5, ((k * 0.61) % 1) * 4 - 2, ((k * 0.83) % 1) * 5 - 2.5);
+        if (trunk) spin.multiplyScalar(0.25);
+        return { o, rest: o.position.clone(), away, spin, posed };
+      });
+    }
+    for (const p of this.parts) {
+      const o = p.o;
+      // (the trunk bobs: pose() has just set its height)
+      const y = o === this.torso ? o.position.y : p.rest.y;
+      o.position.set(p.rest.x + p.away.x * apart, y + p.away.y * apart, p.rest.z + p.away.z * apart);
+      if (p.posed === true) {
+        o.rotation.x += p.spin.x * apart;
+        o.rotation.y += p.spin.y * apart;
+        o.rotation.z += p.spin.z * apart;
+      } else {
+        o.rotation.x = p.spin.x * apart;
+        o.rotation.y = p.spin.y * apart;
+        if (p.posed === 'z') o.rotation.z += p.spin.z * apart;
+        else o.rotation.z = p.spin.z * apart;
+      }
+    }
+    const dir = new THREE.Vector3();
+    this.spill.forEach((s, k) => {
+      s.m.visible = apart > 0.01;
+      if (!s.m.visible) return;
+      spray(k, this.spill.length, dir);
+      dir.y = Math.abs(dir.y) * 0.8 + 0.1;
+      const d = 1.2 + apart * (4 + (k % 3) * 2.2);
+      s.m.position.set(dir.x * d, HEART + dir.y * d - 1, dir.z * d + 0.3);
+      s.m.rotation.set(k * 0.7 + apart * 2, k * 1.3, this.clock * (k % 2 ? 1.6 : -1.3));
+    });
+    this.scattered = apart > 0;
   }
 
   /** Tints, fades and lights it for this frame; `show` fades everything out when it falls apart. */
   private colour(show: number): void {
     const chill = this.chill();
     const ghost = this.ghost;
+    // a show has turned it (partly) to light: everything it is painted with goes towards the same white heat
+    const light = this.directed ? clamp01(this.directed.light ?? 0) : 0;
+    if (light > 0) this.heat.copy(HOT).lerp(this.tint.set(this.look.light), 0.3);
     for (const p of this.paints) {
       p.m.color.copy(p.base).lerp(COLD, chill * 0.6).lerp(GHOST, ghost * 0.4);
       p.m.opacity = (1 - ghost * 0.55) * show;
@@ -789,6 +910,14 @@ abstract class Deity extends Shining {
         // stopped time frosts it over; a blazing halo makes its gold shine
         p.m.emissive.copy(p.base).lerp(COLD, chill);
         p.m.emissiveIntensity = chill * 0.2 + (p.m === this.gold ? this.haloGlow * 0.3 : 0);
+      } else {
+        p.m.emissive.copy(p.lit);
+        p.m.emissiveIntensity = p.glow;
+      }
+      if (light > 0) {
+        p.m.color.lerp(this.heat, light * 0.9);
+        p.m.emissive.lerp(this.heat, light);
+        p.m.emissiveIntensity += (1.1 - p.m.emissiveIntensity) * light;
       }
     }
     const dim = (1 - ghost * 0.65) * show;
@@ -800,7 +929,7 @@ abstract class Deity extends Shining {
     this.core.emissiveIntensity = (0.9 + this.cast * 1.1 + Math.sin(this.clock * 2.2) * 0.15) * dim;
     this.coreGlow.material.opacity = (0.35 + this.cast * 0.35) * dim;
     for (const d of this.dials) d.glow.opacity = (0.1 + this.haloGlow * 0.55 + this.cast * 0.05) * dim;
-    this.poolMat.opacity = (0.14 + this.cast * 0.12 + this.haloGlow * 0.1) * dim;
+    this.poolMat.opacity = (0.14 + this.cast * 0.12 + this.haloGlow * 0.1 + light * 0.3) * dim;
   }
 
   /** It falls apart: the parts come loose and drop, gears spill from its chest, its heart flashes. */

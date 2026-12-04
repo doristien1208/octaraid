@@ -4,5 +4,5 @@
     "lib": ["ES2022", "DOM", "DOM.Iterable"],
     "types": []
   },
-  "include": ["client", "shared", "tests/skillfx.test.ts"]
+  "include": ["client", "shared", "tests/skillfx.test.ts", "tests/showfx.test.ts"]
 }

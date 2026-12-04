@@ -5,6 +5,26 @@ const MAX_PITCH = 1.48;
 const MIN_DIST = 7;
 const MAX_DIST = 32;
 
+/** What a show turns the camera towards: a point, how far of the way (0–1) and how many metres at most. */
+export interface Look {
+  x: number;
+  y: number;
+  z: number;
+  w: number;
+  reach: number;
+}
+
+/** Where a cutscene has the camera: the eye, what it looks at, and how much of the picture is the cutscene's (0–1). */
+export interface CutShot {
+  ex: number;
+  ey: number;
+  ez: number;
+  tx: number;
+  ty: number;
+  tz: number;
+  w: number;
+}
+
 /**
  * Third-person orbit camera. Dragging with either mouse button turns it, the wheel zooms, and the
  * top-down view (V) looks almost straight down so ground markers are easy to read. yaw 0 looks north.
@@ -20,6 +40,10 @@ export class CameraRig {
   /** how hard the camera is being shaken, 0–1 (it wears off by itself) */
   private trauma = 0;
   private shookAt = 0;
+  /** drawn back for a show (a stage's entrance): from when, for how long (ms), how far, how much steeper, towards what */
+  private pulled: { t0: number; dur: number; dist: number; pitch: number; look: Look | null } | null = null;
+  /** a cutscene has the camera (see direct()) */
+  private cut: CutShot | null = null;
   private drag: { id: number; x: number; y: number; button: number; moved: number; at: number } | null = null;
 
   constructor(
@@ -65,11 +89,61 @@ export class CameraRig {
     this.trauma = Math.min(1, this.trauma + amount);
   }
 
+  /**
+   * For `seconds` the camera draws back by `dist` m and looks from `pitch` rad higher, easing out and back:
+   * a stage's entrance (v0.9.2). With `look` it also turns from the player towards that point (the boss that
+   * is arriving), `look.w` of the way and `look.reach` m at most, so the player stays in the picture. The
+   * player's own angle and zoom are left as they are (dragging, the wheel and the movement keys still work
+   * as before), this only adds to them.
+   */
+  pull(dist: number, pitch: number, seconds: number, look: Look | null = null, now = performance.now()): void {
+    this.pulled = { t0: now, dur: seconds * 1000, dist, pitch, look };
+  }
+
+  /**
+   * A cutscene places the camera (the ultimate's last entrance): call it every frame with where the camera
+   * is and what it looks at; `w` blends from the player's own camera (0) to the cutscene's (1), so it can
+   * glide over and back. null: the player's own again. While a cutscene has it, dragging and the wheel do
+   * nothing, and the player's angle and zoom are as they were when it gives the camera back.
+   */
+  direct(shot: CutShot | null): void {
+    this.cut = shot;
+    if (shot) this.drag = null;
+  }
+
   /** `now`: ms, for the shake to wear off (about half a second from a full knock). */
   update(x: number, z: number, now = performance.now()): void {
-    const c = Math.cos(this.pitch) * this.dist;
-    this.camera.position.set(x + Math.sin(this.yaw) * c, 1 + Math.sin(this.pitch) * this.dist, z + Math.cos(this.yaw) * c);
-    this.camera.lookAt(x, 1, z);
+    let [dist, pitch] = [this.dist, this.pitch];
+    let [fx, fy, fz] = [x, 1, z];
+    if (this.pulled) {
+      const u = (now - this.pulled.t0) / this.pulled.dur;
+      if (u >= 1) this.pulled = null;
+      else {
+        // out over the first fifth, back over the last third
+        const ease = (v: number) => v * v * (3 - 2 * v);
+        const w = ease(Math.min(1, u / 0.2)) * ease(Math.min(1, (1 - u) / 0.33));
+        dist += this.pulled.dist * w;
+        pitch = Math.max(MIN_PITCH, Math.min(MAX_PITCH, pitch + this.pulled.pitch * w));
+        const look = this.pulled.look;
+        if (look) {
+          const far = Math.hypot(look.x - x, look.z - z);
+          const k = far > 0.01 ? (w * Math.min(far * look.w, look.reach)) / far : 0;
+          fx += (look.x - x) * k;
+          fz += (look.z - z) * k;
+          fy += (look.y - 1) * w * look.w;
+        }
+      }
+    }
+    const c = Math.cos(pitch) * dist;
+    let [px, py, pz] = [fx + Math.sin(this.yaw) * c, fy + Math.sin(pitch) * dist, fz + Math.cos(this.yaw) * c];
+    const cut = this.cut;
+    if (cut && cut.w > 0) {
+      const w = Math.min(1, cut.w);
+      [px, py, pz] = [px + (cut.ex - px) * w, py + (cut.ey - py) * w, pz + (cut.ez - pz) * w];
+      [fx, fy, fz] = [fx + (cut.tx - fx) * w, fy + (cut.ty - fy) * w, fz + (cut.tz - fz) * w];
+    }
+    this.camera.position.set(px, py, pz);
+    this.camera.lookAt(fx, fy, fz);
     const dt = this.shookAt ? Math.min(0.1, (now - this.shookAt) / 1000) : 0;
     this.shookAt = now;
     if (this.trauma <= 0) return;
@@ -94,7 +168,7 @@ export class CameraRig {
   }
 
   private onDown = (e: PointerEvent) => {
-    if (e.button !== 0 && e.button !== 2) return;
+    if (this.cut || (e.button !== 0 && e.button !== 2)) return;
     this.drag = { id: e.pointerId, x: e.clientX, y: e.clientY, button: e.button, moved: 0, at: performance.now() };
     this.el.setPointerCapture(e.pointerId);
   };
@@ -121,6 +195,7 @@ export class CameraRig {
 
   private onWheel = (e: WheelEvent) => {
     e.preventDefault();
+    if (this.cut) return;
     this.dist = Math.max(MIN_DIST, Math.min(MAX_DIST, this.dist * Math.exp(e.deltaY * 0.001)));
   };
 

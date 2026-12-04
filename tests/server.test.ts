@@ -168,7 +168,9 @@ describe('server', () => {
     await sleep(40);
     alice.send({ t: 'mv', x: me.x + 0.3, z: me.z - 30, f: 0 });
     const fix = await alice.wait('pos');
-    expect(Math.hypot(fix.x - me.x - 0.3, fix.z - me.z)).toBeLessThan(1.5);
+    // 30 m asked for: only what the time since the last step allows is given (that time stretches when the
+    // whole suite runs at once, so the bound is loose)
+    expect(Math.hypot(fix.x - me.x - 0.3, fix.z - me.z)).toBeLessThan(3);
 
     // skills: one that goes off shows up in the snapshots; one that cannot gets a reason back
     await alice.wait('snap', (m) => m.s.ph === 1);

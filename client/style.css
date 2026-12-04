@@ -771,6 +771,51 @@ p {
   inset: 0;
   pointer-events: none;
   z-index: 0;
+  transition: opacity 0.5s ease;
+}
+
+/* a cutscene (the ultimate's last entrance): two black bars slide in over the picture, under the HUD;
+   the name plates and the HUD fade out, all but the flashes and the stage's name */
+.cine-bar {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 11vh;
+  background: #000;
+  pointer-events: none;
+  z-index: 0;
+  transition: transform 0.7s cubic-bezier(0.2, 0.7, 0.2, 1);
+}
+
+.cine-bar.top {
+  top: 0;
+  transform: translateY(-101%);
+}
+
+.cine-bar.bottom {
+  bottom: 0;
+  transform: translateY(101%);
+}
+
+.game.cine .cine-bar {
+  transform: none;
+}
+
+.game.cine .game-labels {
+  opacity: 0;
+}
+
+.hud > :where(:not(.hud-flash, .hud-title)) {
+  transition: opacity 0.5s ease;
+}
+
+.game.cine .hud > :where(:not(.hud-flash, .hud-title)),
+.game.cine .hud > :where(:not(.hud-flash, .hud-title)) * {
+  pointer-events: none !important;
+}
+
+.game.cine .hud > :where(:not(.hud-flash, .hud-title)) {
+  opacity: 0 !important;
 }
 
 .nameplate {
@@ -1601,6 +1646,161 @@ p {
   background: #fff6dc;
 }
 
+/* the results card (v0.9.2): 結算 / 戰鬥紀錄, and who went down to what */
+.results-card {
+  max-height: 92vh;
+  /* the same width on both tabs, so that switching does not move the buttons */
+  width: min(680px, 94vw);
+}
+
+.results-tabs {
+  align-self: center;
+}
+
+.results-tabs button {
+  padding: 4px 16px;
+  font-size: 13px;
+}
+
+.results-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.results-pane[hidden] {
+  display: none;
+}
+
+.deaths {
+  text-align: left;
+  font-size: 13px;
+  border-top: 2px solid var(--line);
+  padding-top: 6px;
+}
+
+.deaths h4 {
+  font-size: 13px;
+  color: #c62828;
+  margin-bottom: 2px;
+}
+
+.deaths .row {
+  display: flex;
+  gap: 10px;
+  align-items: baseline;
+  padding: 4px 6px;
+  border-bottom: 1px solid var(--line);
+}
+
+.deaths .row.mine {
+  background: #fff6dc;
+}
+
+.deaths .who {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  width: 120px;
+  font-weight: 800;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.deaths .list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 14px;
+}
+
+.deaths .d {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  white-space: nowrap;
+}
+
+.deaths .d small {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.deaths .d b {
+  font-weight: 800;
+}
+
+.deaths .d em {
+  font-style: normal;
+  color: #c62828;
+  font-variant-numeric: tabular-nums;
+}
+
+/* a combat log to read back: the results card's tab, the waiting room's channel (dark, for the log's own colours) */
+.log-view {
+  background: #241a44;
+  color: #fff;
+  border-radius: 10px;
+  padding: 8px 12px;
+  font-size: 12px;
+  text-align: left;
+  height: 46vh;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.log-view[hidden] {
+  display: none;
+}
+
+.log-view:empty::before {
+  content: '還沒有戰鬥紀錄：打完一場後會留在這裡';
+  color: #cfc8f0;
+}
+
+.log-view .cl.head {
+  color: #fff;
+  font-weight: 800;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.25);
+  padding-bottom: 3px;
+  margin-bottom: 2px;
+}
+
+.panel.chat .log-view {
+  height: 220px;
+}
+
+.chat-tabs {
+  align-self: flex-start;
+  margin-bottom: 6px;
+}
+
+.chat-tabs button {
+  padding: 3px 14px;
+  font-size: 13px;
+  position: relative;
+}
+
+.chat-tabs button.new::after {
+  content: '';
+  position: absolute;
+  top: 3px;
+  right: 4px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #ffb03b;
+}
+
+.panel.chat .row[hidden] {
+  display: none;
+}
+
 /* combat text, rising from where it happened */
 .float {
   font-family: var(--font);
@@ -1622,6 +1822,34 @@ p {
 .float.crit {
   font-size: 22px;
   color: #ffb03b;
+  /* v0.9.2: it lands big and bounces back before it rises */
+  animation-name: floatpop;
+}
+
+@keyframes floatpop {
+  0% {
+    transform: translateY(0) scale(2.1);
+    opacity: 0;
+  }
+  10% {
+    transform: translateY(-4px) scale(1.5);
+    opacity: 1;
+  }
+  22% {
+    transform: translateY(-9px) scale(0.92);
+    opacity: 1;
+  }
+  32% {
+    transform: translateY(-12px) scale(1.08);
+    opacity: 1;
+  }
+  70% {
+    opacity: 1;
+  }
+  100% {
+    transform: translateY(-46px) scale(1);
+    opacity: 0;
+  }
 }
 
 /* a direct hit: blue-white; with a crit as well, the crit's size */
@@ -2674,4 +2902,108 @@ p {
   width: 720px;
   background: #223;
   z-index: 60;
+}
+
+.chat-log[hidden] {
+  display: none;
+}
+
+/* the name of a stage of the ultimate while its boss arrives (v0.9.2): dark bands above and below, the name between */
+.hud-title {
+  position: absolute;
+  inset: 0;
+  display: none;
+  flex-direction: column;
+  align-items: center;
+  /* the lower third: the boss forms in the middle of the picture, the hotbar is below */
+  justify-content: flex-end;
+  padding-bottom: max(27vh, 210px);
+  gap: 6px;
+  pointer-events: none;
+  text-align: center;
+  transform-origin: 50% 68%;
+  background: linear-gradient(180deg, rgba(8, 6, 20, 0.5) 0%, rgba(8, 6, 20, 0) 24%, rgba(8, 6, 20, 0) 46%, rgba(8, 6, 20, 0.42) 66%, rgba(8, 6, 20, 0.5) 100%);
+}
+
+.hud-title.show {
+  display: flex;
+  animation: titlecard var(--secs, 3s) ease-in-out both;
+}
+
+.hud-title small {
+  font-size: 18px;
+  font-weight: 800;
+  letter-spacing: 0.5em;
+  padding-left: 0.5em;
+  color: #ffe9a8;
+  text-shadow: 0 2px 10px rgba(0, 0, 0, 0.9);
+}
+
+.hud-title strong {
+  font-size: 46px;
+  font-weight: 900;
+  line-height: 1.15;
+  letter-spacing: 0.18em;
+  padding-left: 0.18em;
+  color: #fff;
+  text-shadow:
+    0 0 18px rgba(255, 220, 140, 0.9),
+    0 3px 14px rgba(0, 0, 0, 0.9);
+}
+
+/* a line under the name, drawn from its middle outwards */
+.hud-title::after {
+  content: '';
+  width: min(440px, 62vw);
+  height: 2px;
+  margin-top: 4px;
+  background: linear-gradient(90deg, rgba(255, 217, 138, 0) 0%, rgba(255, 217, 138, 0.95) 30%, #fff6d8 50%, rgba(255, 217, 138, 0.95) 70%, rgba(255, 217, 138, 0) 100%);
+}
+
+.hud-title.show::after {
+  animation: titleline var(--secs, 3s) ease-out both;
+}
+
+.hud-title.grand strong {
+  font-size: 64px;
+  color: #fff6d8;
+  text-shadow:
+    0 0 28px rgba(255, 200, 90, 1),
+    0 0 60px rgba(255, 170, 60, 0.7),
+    0 3px 14px rgba(0, 0, 0, 0.9);
+}
+
+.hud-title.grand::after {
+  width: min(680px, 78vw);
+  height: 3px;
+}
+
+@keyframes titlecard {
+  0% {
+    opacity: 0;
+    transform: scale(1.16);
+  }
+  11% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  84% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(0.985);
+  }
+}
+
+@keyframes titleline {
+  0%,
+  8% {
+    transform: scaleX(0);
+  }
+  30%,
+  100% {
+    transform: scaleX(1);
+  }
 }

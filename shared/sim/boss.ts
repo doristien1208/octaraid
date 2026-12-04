@@ -256,6 +256,17 @@ export interface Stage {
   time?: number;
   /** its enrage cast ends the fight this many seconds into the stage */
   enrageAt?: number;
+  /**
+   * an entrance (v0.9.2): for this many seconds after the stage before it ends, its bosses stand there,
+   * cannot be hit and do nothing, while the clients show them arriving; the stage's timeline and enrage
+   * clock start when it is over. Not played when the fight starts from this stage (offline practice).
+   */
+  intro?: number;
+  /**
+   * the entrance is a cutscene: the whole fight stands still for its length (Fight.hold()): nobody moves or
+   * acts, no cooldown, status or clock runs, and the clients hide the HUD and move the camera themselves
+   */
+  cutscene?: boolean;
 }
 
 export interface BossScript {
@@ -431,6 +442,8 @@ export class BossBrain {
   private previewing: { shown: boolean } | null = null;
   /** scheduling what was foreseen: unmarked */
   private hiding = false;
+  /** a stage's entrance lasts until this tick (0: none going on) */
+  private introUntil = 0;
   /** the enemy whose mechanic is being scheduled or is going off */
   private caster: Foe | null = null;
   /** set by a mechanic as it goes off: it was done right (a tower, a stack, a spread, a rift, a cage), or not */
@@ -519,6 +532,22 @@ export class BossBrain {
     this.phase = -1;
     this.shift = 0;
     this.next = 0;
+    // an entrance: nothing can be hit and nothing happens until it is over (step() ends it)
+    const intro = reuse ? 0 : (st.intro ?? 0);
+    // (a cutscene: the fight's clock stands still for its length, so the entrance is over on the step after it)
+    this.introUntil = intro > 0 ? f.tick + (st.cutscene ? 1 : sec(intro)) : 0;
+    if (intro > 0 && st.cutscene) f.hold(sec(intro));
+    if (this.introUntil) {
+      boss.untargetable = true;
+      // (spawnTwin() set it above: the compiler only saw the null before that)
+      const twin = this.twin as Foe | null;
+      if (twin) twin.untargetable = true;
+    }
+  }
+
+  /** A stage's bosses are arriving (its entrance, v0.9.2): they cannot be hit, do nothing and take no enmity yet. */
+  get arriving(): boolean {
+    return this.introUntil > 0;
   }
 
   /** This stage is over: an intermission's time is up, or its bosses (the twin too when both must fall) are down. */
@@ -559,10 +588,19 @@ export class BossBrain {
     return !!this.stages;
   }
 
-  /** For the HUD: [stage, ticks into it, its enrage in seconds (0: an intermission, which shows its length)]. */
-  stageClock(): [number, number, number] {
+  /**
+   * For the HUD: [stage, ticks into it, its enrage in seconds (0: an intermission, which shows its length)],
+   * and while its bosses are still arriving a fourth: [ticks left of the entrance, its length in ticks], with
+   * a 1 after them when the entrance is a cutscene (the fight stands still).
+   */
+  stageClock(): [number, number, number] | [number, number, number, [number, number] | [number, number, 1]] {
     const st = this.stages?.[this.stageIndex];
-    return [Math.max(0, this.stageIndex), this.fight.tick - this.stageStart, st ? (st.enrageAt ?? 0) : 0];
+    const enrage = st ? (st.enrageAt ?? 0) : 0;
+    const stage = Math.max(0, this.stageIndex);
+    const held = this.fight.holding;
+    if (this.introUntil && held > 0) return [stage, 0, enrage, [held, sec(st?.intro ?? 0), 1]];
+    if (this.introUntil) return [stage, 0, enrage, [Math.max(0, this.introUntil - this.fight.tick), sec(st?.intro ?? 0)]];
+    return [stage, this.fight.tick - this.stageStart, enrage];
   }
 
   get current(): Phase | undefined {
@@ -645,8 +683,17 @@ export class BossBrain {
         return;
       }
     }
+    if (this.introUntil) {
+      // the stage's bosses are still arriving
+      if (f.tick < this.introUntil) return;
+      this.introUntil = 0;
+      if (this.stages![this.stageIndex]!.time === undefined) {
+        this.foe.untargetable = false;
+        if (this.twin) this.twin.untargetable = false;
+      }
+    }
     if (this.phase < 0) {
-      // a stage's clock starts with its first phase (the first stage's at the pull, not during the countdown)
+      // a stage's clock starts with its first phase (the first stage's at the pull, not during the countdown; after its entrance)
       this.stageStart = f.tick;
       this.enter(0);
     }

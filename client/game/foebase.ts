@@ -5,6 +5,29 @@ import type { SnapStatus } from '../../shared/protocol';
 import { box, mesh, toonGradient } from './models';
 
 /**
+ * How a show holds an enemy for a moment instead of its own ways (a stage's entrance in the ultimate): it is
+ * off the floor, another size, and, for the clockwork deities, made of light, running backwards, spread
+ * wide or in pieces. While it is directed its ring and its name are not drawn, and one that is gone does not
+ * sink away or fall apart.
+ */
+export interface Direction {
+  /** metres its body is off the floor */
+  lift?: number;
+  /** its size, 1 as always (the deities shrink towards their heart, the others towards their feet) */
+  size?: number;
+  /** the deities: how much of it is light rather than plate, 0 … 1 */
+  light?: number;
+  /** the deities: how fast its clocks (halo, hands, gears, pendulum) run: 1 as always, 0 stopped, negative backwards */
+  tempo?: number;
+  /** the deities: arms and wings spread wide, the head back, 0 … 1 */
+  open?: number;
+  /** the deities: how far its parts are flung apart, 0 whole … 1 all over the place */
+  apart?: number;
+  /** the deities: grey and see-through as when it cannot be hit, 0 … 1 (0 when left out) */
+  ghost?: number;
+}
+
+/**
  * What the view needs from any enemy on screen: the training dummy, the bosses (built in code, section 八)
  * and what they summon.
  */
@@ -12,6 +35,8 @@ export interface FoeView {
   readonly root: THREE.Group;
   /** what a mouse click on it hits */
   readonly hitbox: THREE.Object3D;
+  /** how high its body stands, metres */
+  readonly height: number;
   update(x: number, z: number, f: number, dt: number, time: number): void;
   setTargeted(on: boolean): void;
   /** the name of the move it is casting, or null */
@@ -24,8 +49,12 @@ export interface FoeView {
   setState(untargetable: boolean, gone: boolean): void;
   /** a one-off move: 'jump' (a leap), 'glow' (a twin's weapon burns), 'charge' (熾核 rushes) */
   act(move: string): void;
+  /** a show holds it like this from now on (see Direction); null gives it back to itself */
+  direct?(d: Direction | null): void;
   dispose(): void;
 }
+
+const WHITE = new THREE.Color(0xffffff);
 
 /** The ground ring with its positional ticks, the picked ring, the name plate and the hitbox, shared by all foes. */
 export abstract class FoeBase implements FoeView {
@@ -40,13 +69,18 @@ export abstract class FoeBase implements FoeView {
   private readonly plate: HTMLElement;
   protected casting: string | null = null;
   protected shake = 0;
+  /** a hit lights the whole body for a moment (v0.9.2): how much is left of it, and what each material glowed with before */
+  private struck = 0;
+  private struckMats: { m: THREE.MeshToonMaterial; color: THREE.Color; glow: number }[] | null = null;
   protected fade = 1;
   protected gone = false;
   protected untargetable = false;
+  /** a show holds it (see Direction) */
+  protected directed: Direction | null = null;
 
   constructor(
     readonly kind: FoeKind,
-    height: number,
+    readonly height: number,
     ticks: boolean,
   ) {
     const r = FOES[kind].ring;
@@ -118,6 +152,24 @@ export abstract class FoeBase implements FoeView {
 
   hit(): void {
     this.shake = 1;
+    this.struck = 1;
+  }
+
+  /**
+   * The white flash of a hit: every cartoon material of the body glows towards white and back in about a
+   * tenth of a second. Only colours change (no shader is built); a part whose glow the model animates itself
+   * keeps its own (animate() runs after this and has the last word).
+   */
+  private struckGlow(dt: number): void {
+    if (this.struck <= 0) return;
+    this.struck = Math.max(0, this.struck - dt * 9);
+    this.struckMats ??= this.mats.filter((m): m is THREE.MeshToonMaterial => m instanceof THREE.MeshToonMaterial).map((m) => ({ m, color: m.emissive.clone(), glow: m.emissiveIntensity }));
+    const k = this.struck * this.struck;
+    for (const l of this.struckMats) {
+      l.m.emissive.copy(l.color).lerp(WHITE, k * 0.6);
+      l.m.emissiveIntensity = l.glow + (0.55 - l.glow * 0.5) * k;
+    }
+    if (this.struck <= 0) this.struckMats = null;
   }
 
   setState(untargetable: boolean, gone: boolean): void {
@@ -141,11 +193,33 @@ export abstract class FoeBase implements FoeView {
     void move;
   }
 
+  direct(d: Direction | null): void {
+    if (!d && this.directed) {
+      // back to itself: on the floor, its ring and its name as they were (one that is gone goes on sinking)
+      this.body.position.y = 0;
+      this.body.scale.setScalar(1);
+      this.ringMat.opacity = 0.7 * this.fade;
+      this.plate.style.opacity = String(this.fade);
+    }
+    this.directed = d;
+  }
+
+  /** Where a show has its body: off the floor, another size. A model that carries itself (the deities) does it its own way. */
+  protected stage(d: Direction): void {
+    this.body.position.y = d.lift ?? 0;
+    this.body.scale.setScalar(Math.max(0.001, d.size ?? 1));
+  }
+
   update(x: number, z: number, f: number, dt: number, time: number): void {
     this.root.position.set(x, 0, z);
     this.root.rotation.y = f;
     this.shake = Math.max(0, this.shake - dt * 6);
-    if (this.gone) {
+    this.struckGlow(dt);
+    if (this.directed) {
+      this.ringMat.opacity = 0;
+      this.plate.style.opacity = '0';
+      this.stage(this.directed);
+    } else if (this.gone) {
       // sinks into the ground
       this.fade = Math.max(0, this.fade - dt * 0.9);
       this.body.position.y = -(1 - this.fade) * 2.5;

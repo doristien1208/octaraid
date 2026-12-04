@@ -1,4 +1,5 @@
 import { store } from './dom';
+import { ASCENT, METEORS, REWIND, type Entrance } from './game/entrance';
 
 export type Sfx =
   | 'click'
@@ -147,6 +148,98 @@ export class Audio {
         this.tone(t + 0.02, 147, 73, 0.34, 'square', 0.08);
         break;
     }
+  }
+
+  /**
+   * The entrance of a stage of the ultimate (v0.9.2), `seconds` long, each with its own sound, timed to the
+   * same beats as the picture (entrance.ts). The meteors: 凍核 leaps up with a thump and a rising whistle,
+   * then a whistle coming down and a crash for each (fire dull, ice glassy), a hiss of steam, a chord when
+   * they can be hit. The rewind: glass breaking, silence,
+   * a tone climbing with ticks that come faster and faster, and a bell when it snaps together. The ascent
+   * (the cutscene): a blow, a long climb with the ticking, a whine cut off at its top, the burst, tones
+   * coming down with the new form, and the fullest chord there is when it touches down.
+   */
+  entrance(kind: Entrance, seconds: number): void {
+    const ctx = this.ctx;
+    if (!ctx || !this.sfxOn || ctx.state !== 'running') return;
+    const t = ctx.currentTime;
+    /** ticks from t0 to t1, the gap between them shrinking from `gap` by `by` each time */
+    const ticks = (t0: number, t1: number, gap: number, by: number, vol: number): void => {
+      for (let at = t0, k = 0; at < t1 && k < 60; at += gap, gap = Math.max(0.035, gap * by), k++) this.tone(at, k % 2 ? 1700 : 2200, 1400, 0.03, 'square', vol);
+    };
+    if (kind === 'meteors') {
+      // 凍核 leaps into the sky: a thump and a whistle going up
+      this.noise(t + METEORS.leap * 0.35, 0.25, 0.22, 1800);
+      this.swell(t + METEORS.leap * 0.35, 500, 2600, METEORS.leap * 0.65, 'sawtooth', 0.05);
+      [METEORS.lead, METEORS.twin].forEach((share, k) => {
+        const land = t + share * seconds;
+        this.swell(land - METEORS.fall - 0.25, k ? 2400 : 1500, k ? 420 : 170, METEORS.fall + 0.25, 'sawtooth', 0.09);
+        this.noise(land, k ? 0.6 : 0.9, k ? 0.3 : 0.42, k ? 2600 : 420);
+        this.tone(land, k ? 110 : 82, 36, 0.7, 'sine', 0.42);
+        // ice rings like glass
+        if (k) [1319, 1760, 2349].forEach((f, j) => this.tone(land + j * 0.03, f, f * 0.98, 0.5, 'sine', 0.06));
+      });
+      this.noise(t + METEORS.twin * seconds + 0.24, 1.1, 0.14, 5200);
+      [294, 370, 440, 587].forEach((f, k) => this.tone(t + seconds + k * 0.012, f, f, 0.9, 'triangle', 0.11));
+      return;
+    }
+    if (kind === 'rewind') {
+      const hang = t + REWIND.hang * seconds;
+      const snap = t + REWIND.snap * seconds;
+      this.noise(t, 0.3, 0.3, 6000);
+      [2093, 1568, 2637].forEach((f, k) => this.tone(t + k * 0.02, f, f * 0.6, 0.25, 'sine', 0.07));
+      this.swell(hang, 196, 1568, snap - hang, 'sine', 0.13);
+      this.swell(hang, 294, 2349, snap - hang, 'sine', 0.07);
+      ticks(hang, snap - 0.05, 0.26, 0.84, 0.05);
+      this.noise(snap, 0.5, 0.3, 900);
+      this.tone(snap, 98, 40, 0.6, 'sine', 0.4);
+      [392, 494, 587, 784, 1175].forEach((f, k) => this.tone(snap + k * 0.01, f, f, 1.3, 'triangle', 0.12));
+      return;
+    }
+    const A = ASCENT;
+    const [still, risen, gone, formed, landed] = [t + A.still * seconds, t + A.risen * seconds, t + A.gone * seconds, t + A.formed * seconds, t + A.landed * seconds];
+    // struck still
+    this.noise(t, 0.4, 0.3, 700);
+    this.tone(t, 82, 41, 0.9, 'sine', 0.4);
+    // it rises: a long climb, the clock ticking backwards faster and faster
+    this.swell(still, 55, 110, risen - still + 0.2, 'triangle', 0.28);
+    this.swell(still, 165, 660, risen - still + 0.2, 'sine', 0.12);
+    this.swell(still + (risen - still) * 0.4, 247, 988, (risen - still) * 0.6 + 0.2, 'sine', 0.07);
+    ticks(still, risen, 0.5, 0.9, 0.045);
+    // it falls in on itself: a whine, cut off
+    this.swell(risen, 660, 2800, gone - risen, 'sine', 0.16);
+    this.swell(risen, 110, 440, gone - risen, 'sawtooth', 0.07);
+    ticks(risen, gone - 0.05, 0.07, 0.96, 0.04);
+    // the burst
+    const burst = gone + 0.06;
+    this.noise(burst, 1.1, 0.42, 520);
+    this.tone(burst, 98, 30, 1.1, 'sine', 0.48);
+    [220, 262, 330, 440, 523].forEach((f, k) => this.tone(burst + k * 0.012, f, f, 1.6, 'triangle', 0.1));
+    // it comes down
+    this.tone(formed, 880, 220, landed - formed, 'sine', 0.07);
+    [196, 247, 294].forEach((f) => this.swell(formed, f, f * 1.005, landed - formed, 'triangle', 0.09));
+    // it touches down
+    this.noise(landed, 0.9, 0.4, 480);
+    this.tone(landed, 98, 38, 0.9, 'sine', 0.45);
+    [262, 330, 392, 523, 659, 784, 1047].forEach((f, k) => this.tone(landed + k * 0.012, f, f, 1.8, 'triangle', 0.13));
+    [1568, 2093].forEach((f, k) => this.tone(landed + 0.1 + k * 0.09, f, f, 0.9, 'sine', 0.06));
+  }
+
+  /** A tone that grows over `dur` seconds and is cut off at its end: something gathering. */
+  private swell(t: number, f0: number, f1: number, dur: number, type: OscillatorType, vol: number): void {
+    const ctx = this.ctx;
+    if (!ctx || !this.gain) return;
+    const osc = ctx.createOscillator();
+    const g = ctx.createGain();
+    osc.type = type;
+    osc.frequency.setValueAtTime(f0, t);
+    osc.frequency.exponentialRampToValueAtTime(Math.max(20, f1), t + dur);
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(vol, t + dur * 0.9);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    osc.connect(g).connect(this.gain);
+    osc.start(t);
+    osc.stop(t + dur + 0.02);
   }
 
   /** A burst of filtered noise: hits and explosions. */

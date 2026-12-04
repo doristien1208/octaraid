@@ -110,7 +110,7 @@ export class Bot {
     }
     // something lands soon and I am not where I should be: move now, even out of a cast
     const urgent = !freeze && this.urgent(me, goal);
-    const still = f.phase === 'fight' && focus && !urgent ? this.act(me, focus, goal) : false;
+    const still = f.phase === 'fight' && !urgent ? (focus ? this.act(me, focus, goal) : this.tend(me, goal)) : false;
     if (!freeze && !me.dash && (urgent || (!me.cast && !still))) this.walk(me, goal);
   }
 
@@ -1016,6 +1016,39 @@ export class Bot {
 
 
   // ------------------------------------------------------------------ skills
+
+  /**
+   * Nothing can be hit (a stage's entrance, an intermission): a healer uses the quiet to raise the fallen
+   * and heal the hurt, in the same order as with an enemy to fight. True while it stands still for a cast.
+   */
+  private tend(me: Fighter, goal: [number, number]): boolean {
+    if (me.role !== 'healer') return false;
+    const f = this.fight;
+    const t = f.tick;
+    if (me.cast || me.dash || me.lockUntil > t) return !!me.cast;
+    const gcdLeft = me.gcdAt + me.gcdLen - t;
+    const weave = gcdLeft >= RULES.lock + 3;
+    const use = (slot: number, target: string | null) => f.use(this.id, slot, { target }) === 'ok';
+    const ready = (slot: number) => this.readyIn(me, slot) <= 0;
+    const settled = Math.hypot(goal[0] - me.x, goal[1] - me.z) < (this.busy() ? 0.9 : 1.2);
+    const allies = [...f.players.values()];
+    const fallen = allies.find((q) => q.dead && reach(me.x, me.z, { x: q.x, z: q.z, r: RULES.playerRadius }) <= 30);
+    const alive = allies.filter((q) => !q.dead);
+    const pct = (q: Fighter) => q.hp / f.maxHp(q);
+    const lowest = alive.reduce((a, b) => (pct(b) < pct(a) ? b : a), me);
+    const avg = alive.reduce((n, q) => n + pct(q), 0) / Math.max(1, alive.length);
+    const priest = me.job.id === 'priest';
+    if (!priest && avg < 0.8 && weave && ready(3) && use(3, null)) return false;
+    if (priest && pct(lowest) < 0.55 && ready(9) && use(9, lowest.id)) return false;
+    if (fallen && ready(4) && ready(5) && weave && use(5, null)) return false;
+    if (gcdLeft > 0) return false;
+    if (!settled && !me.statuses.some((s) => s.id === 'swift')) return false;
+    if (fallen && ready(4)) return use(4, fallen.id);
+    if (avg < 0.8 && ready(2)) return use(2, null);
+    if (priest && avg < 0.75) return use(8, null);
+    if (pct(lowest) < 0.9) return use(1, lowest.id);
+    return false;
+  }
 
   /** Uses a skill if it is time; true while it wants to stand still for a cast. */
   private act(me: Fighter, focus: Foe, goal: [number, number]): boolean {

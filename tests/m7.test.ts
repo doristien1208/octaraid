@@ -54,7 +54,10 @@ describe('時律機神殿', () => {
         if (r.reason !== 'clear') continue;
         clears++;
         expect(starts, jobs.join(',')).toHaveLength(6);
-        const took = [starts[1]! - starts[0]!, starts[3]! - starts[2]!, starts[5]! - starts[4]!, r.time - starts[5]!];
+        // a stage's own clock starts after its entrance (v0.9.2): the entrance is not fighting time
+        // (a cutscene is not on the fight's clock at all: nothing to take off)
+        const intro = (k: number) => (stages[k]!.cutscene ? 0 : (stages[k]!.intro ?? 0));
+        const took = [starts[1]! - starts[0]!, starts[3]! - starts[2]! - intro(2), starts[5]! - starts[4]! - intro(4), r.time - starts[5]! - intro(5)];
         const [p1, p2, p3, p4] = took;
         expect(p1, `${jobs.join(',')} P1`).toBeLessThan(165 - 15);
         expect(p2, `${jobs.join(',')} P2`).toBeLessThan(195 - 10);

@@ -153,6 +153,7 @@ class DummyFoe implements FoeView {
   private readonly d: Dummy;
   readonly root: THREE.Group;
   readonly hitbox: THREE.Object3D;
+  readonly height = 3;
 
   constructor() {
     this.d = new Dummy(FOES.dummy.name, FOES.dummy.ring);

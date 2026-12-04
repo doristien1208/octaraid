@@ -5,5 +5,5 @@
     "types": ["node"]
   },
   "include": ["server", "shared", "tests"],
-  "exclude": ["tests/skillfx.test.ts"]
+  "exclude": ["tests/skillfx.test.ts", "tests/showfx.test.ts"]
 }

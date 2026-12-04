@@ -3,7 +3,7 @@ import { FOES, type FoeKind } from '../bosses/foes';
 import { RULES, TICK_RATE, sec } from '../constants';
 import type { Encounter } from '../encounters';
 import { LB_SLOT, LIMIT_BREAKS, ROLE_HP, SPRINT_SLOT, jobById, skillAt, type Fx, type Job, type JobId, type Role, type SkillInfo } from '../jobs';
-import type { DenyReason, EndReason, FightEvent, GameResult, PlayerStats, SnapStatus, SnapTele, Snapshot } from '../protocol';
+import type { DeathNote, DenyReason, EndReason, FightEvent, GameResult, PlayerStats, SnapStatus, SnapTele, Snapshot } from '../protocol';
 import { Rng } from '../rng';
 import { STATUS, STATUS_IDS, type StatusId } from '../status';
 import { angleDiff, clampToArena, faceTowards, reach, sideOf, spawnPoints } from './arena';
@@ -52,6 +52,8 @@ interface Dash {
   then?: { slot: number; fx: Fx[]; target: string };
   /** knocked off a cliff: down on landing */
   fall?: boolean;
+  /** the move that knocked them (for the record of who went down to what) */
+  by?: string;
 }
 
 export interface Fighter {
@@ -179,6 +181,10 @@ export class Fight {
   phase: 'countdown' | 'fight' | 'over' = 'countdown';
   countdown: number = RULES.countdown;
   fightTicks = 0;
+  /** steps left of a standstill (a cutscene: the ultimate's last entrance); see hold() */
+  private holdLeft = 0;
+  /** steps spent standing still so far: `tick` did not count them, so no timer saw them pass */
+  private heldSteps = 0;
   result: GameResult | null = null;
   /** Limit Break gauge, 0–100 */
   lb = 0;
@@ -201,6 +207,8 @@ export class Fight {
   private readonly rng: Rng;
   /** what is hitting the players right now (a boss move, 攻擊), named in the damage events for the combat log */
   hitName: string | null = null;
+  /** every time a player went down, in order: what did it and by how much (the results show it) */
+  readonly deathLog: DeathNote[] = [];
   private foeSeq = 0;
   private events: FightEvent[] = [];
   /** who is casting the Limit Break */
@@ -281,6 +289,11 @@ export class Fight {
   move(id: string, x: number, z: number, f: number, nowMs: number): [number, number] | null {
     const p = this.players.get(id);
     if (!p || this.phase === 'over') return null;
+    if (this.holdLeft > 0) {
+      // a standstill: nobody walks; a client that did is put back
+      p.reportedAt = nowMs;
+      return Math.hypot(x - p.x, z - p.z) > 0.05 ? [p.x, p.z] : null;
+    }
     if (p.dash) return null; // the server moves it for now; the client follows the snapshots
     const gap = p.reportedAt < 0 ? RULES.moveGap : Math.min(RULES.moveGap, Math.max(0, (nowMs - p.reportedAt) / 1000));
     p.reportedAt = nowMs;
@@ -312,7 +325,7 @@ export class Fight {
    */
   jump(id: string): void {
     const p = this.players.get(id);
-    if (!p || this.phase === 'over' || p.dead || p.dash || this.stunned(p)) return;
+    if (!p || this.phase === 'over' || this.holdLeft > 0 || p.dead || p.dash || this.stunned(p)) return;
     if (this.tick - p.jumpAt < RULES.jump) return;
     p.jumpAt = this.tick;
     const c = p.cast;
@@ -327,7 +340,7 @@ export class Fight {
   use(id: string, slot: number, req: { target?: string | null; dx?: number; dz?: number } = {}): UseResult {
     const p = this.players.get(id);
     if (!p || !Number.isInteger(slot) || slot < 0 || slot > SPRINT_SLOT) return 'target';
-    if (this.phase !== 'fight') return 'phase';
+    if (this.phase !== 'fight' || this.holdLeft > 0) return 'phase';
     if (p.dead) return 'dead';
     if (this.stunned(p)) return 'busy';
     return this.tryUse(p, slot, req.target ?? null, req.dx ?? 0, req.dz ?? 0, true);
@@ -357,13 +370,39 @@ export class Fight {
       bossHp: max ? Math.round((bosses.reduce((n, f) => n + f.hp, 0) / max) * 1000) / 1000 : 0,
       stage: this.brain?.staged ? this.brain.stageIndex : undefined,
       stats: [...this.players.values()].map((p) => ({ ...p.stats, dmg: Math.round(p.stats.dmg), heal: Math.round(p.stats.heal), taken: Math.round(p.stats.taken) })),
+      deaths: this.deathLog.length ? this.deathLog.slice() : undefined,
     };
   }
 
   // ================================================================ the clock
 
+  /**
+   * The fight stands still for this many steps (a cutscene): `tick` and the fight's time do not advance, so
+   * every cast, cooldown, status, pool and clock is exactly where it was when it goes on, and nobody can
+   * move, jump or use a skill meanwhile. Snapshots keep counting (`k`), so the clients keep playing them.
+   */
+  hold(ticks: number): void {
+    if (this.phase === 'over' || ticks <= 0) return;
+    this.holdLeft = Math.max(this.holdLeft, Math.round(ticks));
+    // a jump or a run in progress would otherwise show for the whole standstill
+    for (const p of this.players.values()) {
+      p.jumpAt = Math.min(p.jumpAt, this.tick - RULES.jump);
+      p.movedAt = Math.min(p.movedAt, this.tick - 5);
+    }
+  }
+
+  /** Steps left of a standstill (0: the fight is going on). */
+  get holding(): number {
+    return this.holdLeft;
+  }
+
   step(): void {
     if (this.phase === 'over') return;
+    if (this.holdLeft > 0) {
+      this.holdLeft--;
+      this.heldSteps++;
+      return;
+    }
     this.tick++;
     if (this.phase === 'countdown') {
       if (--this.countdown <= 0) this.pull();
@@ -779,7 +818,7 @@ export class Fight {
       // the body lies at the edge it went over, where a healer can reach it
       [p.x, p.z] = clampToArena(this.enc.arena, p.x, p.z);
       this.emit({ k: 'fell', i: p.id });
-      this.die(p);
+      this.die(p, d.by ?? '掉下懸崖', undefined, true);
       return;
     }
     if (d.then) {
@@ -905,10 +944,12 @@ export class Fight {
     }
     q.statuses = q.statuses.filter((s) => !STATUS[s.id].shield || s.v > 0);
     if (q.statuses.some((s) => STATUS[s.id].floor) && q.hp - amount < 1) amount = Math.max(0, q.hp - 1);
+    const before = q.hp;
     q.hp -= amount;
     q.stats.taken += amount + absorbed;
     this.emit({ k: 'dmg', s: src?.id ?? null, t: q.id, a: amount, ab: absorbed || undefined, n });
-    if (q.hp <= 0) this.die(q);
+    // an ordinary attack is named after whoever dealt it (the record of who went down to what shows only this name)
+    if (q.hp <= 0) this.die(q, n && n !== '攻擊' ? n : src ? `${src.name}的攻擊` : (n ?? '傷害'), amount - before);
     return amount;
   }
 
@@ -932,14 +973,14 @@ export class Fight {
     if (q.dead) return;
     if (q.cast) this.interrupt(q);
     q.queued = null;
-    q.dash = { x0: q.x, z0: q.z, x1, z1, t0: this.tick, t1: this.tick + Math.max(1, ticks), fall };
+    q.dash = { x0: q.x, z0: q.z, x1, z1, t0: this.tick, t1: this.tick + Math.max(1, ticks), fall, by: this.hitName ?? undefined };
     q.movedAt = this.tick;
     this.emit({ k: 'kb', i: q.id });
   }
 
-  /** Down at once (crushed in a prison, the enrage). */
-  kill(q: Fighter): void {
-    if (!q.dead) this.die(q);
+  /** Down at once (crushed in a prison, a mark that met its opposite): `by` the move's name when it is not the one going off. */
+  kill(q: Fighter, by?: string): void {
+    if (!q.dead) this.die(q, by ?? this.hitName ?? '即死');
   }
 
   /** The fight's seeded random number, for the boss engine. */
@@ -1009,7 +1050,10 @@ export class Fight {
     return p.statuses.some((s) => STATUS[s.id].stun);
   }
 
-  /** Heals a player; returns the HP actually restored. Healing makes enmity on every enemy. */
+  /**
+   * Heals a player; returns the HP actually restored. Healing makes enmity on every enemy, except while a
+   * stage's bosses are arriving (their entrance): the tank cannot hit them yet to hold them.
+   */
   private heal(src: Fighter | null, q: Fighter, raw: number, varies: boolean, hot = false, sk?: number): number {
     if (q.dead) return 0;
     let amount = raw * (src ? this.echoMul(src) * (1 + RULES.det) * (1 + this.statusSum(src, 'healMul')) : 1);
@@ -1024,7 +1068,7 @@ export class Fight {
     q.hp += eff;
     if (src) {
       src.stats.heal += eff;
-      const foes = this.foes.filter((f) => f.hp > 0);
+      const foes = this.brain?.arriving ? [] : this.foes.filter((f) => f.hp > 0);
       if (!src.dead) for (const f of foes) f.enmity.set(src.id, (f.enmity.get(src.id) ?? 0) + (eff * RULES.enmityHeal) / foes.length);
     }
     if (amount > 0) this.emit({ k: 'heal', s: src?.id ?? null, t: q.id, a: amount, c: crit ? 1 : undefined, hot: hot ? 1 : undefined, sk });
@@ -1054,11 +1098,16 @@ export class Fight {
     foe.enmity.set(p.id, top * (1 + RULES.provokeLead) + 10);
   }
 
-  private die(q: Fighter): void {
+  /** `by`: what did it; `over`: the damage beyond their HP (none when they were put down outright); `fell`: off the cliff. */
+  private die(q: Fighter, by: string, over?: number, fell = false): void {
     q.hp = 0;
     q.dead = true;
     q.diedAt = this.tick;
     q.stats.deaths++;
+    const note: DeathNote = { i: q.id, t: Math.round(this.fightTicks / TICK_RATE), n: by };
+    if (over !== undefined) note.o = Math.max(0, Math.round(over));
+    if (fell) note.f = 1;
+    this.deathLog.push(note);
     q.diedWeak = q.statuses.some((s) => s.id === 'weak' || s.id === 'brink') ? 1 : 0;
     q.statuses = q.statuses.filter((s) => s.id === 'echo' || s.id === 'timeKey');
     if (this.lbBy === q.id) this.lbBy = null;
@@ -1066,7 +1115,7 @@ export class Fight {
     q.queued = null;
     q.dash = null;
     for (const foe of this.foes) foe.enmity.delete(q.id);
-    this.emit({ k: 'die', i: q.id });
+    this.emit({ k: 'die', i: q.id, n: note.n, o: note.o, f: note.f });
   }
 
   /** skill: 25% HP and weakness; lb: full HP, no weakness; auto: the no-healer rule, like a skill. */
@@ -1394,7 +1443,8 @@ export class Fight {
     const ev = this.events;
     this.events = [];
     return {
-      k: t,
+      // a standstill does not stop the snapshots' own count
+      k: t + this.heldSteps,
       ph: this.phase === 'countdown' ? 0 : this.phase === 'fight' ? 1 : 2,
       cd: this.countdown,
       el: this.fightTicks,
